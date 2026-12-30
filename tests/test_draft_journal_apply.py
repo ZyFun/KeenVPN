@@ -83,12 +83,12 @@ class _Process:
         if self.snapshot != change.before:
             return FileStepFailure.CONFLICT
         self.calls.append(change)
-        revision = metadata_revision(str(len(self.calls)).encode("ascii"))
+        revision = metadata_revision(change.before.revision.encode("ascii"))
         self.snapshot = ProcessSnapshot(change.after, revision)
         return self.snapshot
 
 
-class DraftJournalApplyTests(unittest.TestCase):
+class DraftJournalFixture:
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         info = self.root.stat()
@@ -161,6 +161,19 @@ class DraftJournalApplyTests(unittest.TestCase):
         self.assertEqual(len(document["events"]), len(result.events))
         self.assertEqual(document["operation_id"], result.backup.backup_id)
         return document
+
+
+class DraftJournalApplyTests(DraftJournalFixture, unittest.TestCase):
+    def test_unnumbered_attempt_requires_verified_empty_history_before_backup_and_journal(self):
+        self.save(self.file_candidate)
+        with patch.object(self.journal, "next_sequence", side_effect=OSError()):
+            self.assertEqual(self.apply().code, "draft_apply_recovery_required")
+        self.assertFalse(self.backups.exists())
+        with patch.object(self.journal, "next_sequence", side_effect=(1, 2)):
+            self.assertEqual(self.apply().code, "draft_journal_sequence_required")
+        self.assertEqual(len(list(self.backups.glob("*.json"))), 1)
+        self.assertFalse(self.journals.exists())
+        self.assertEqual(self.first.read_bytes(), ORIGINAL)
 
     def test_intent_and_result_for_every_stage_are_durable_under_common_lock(self):
         self.save(self.mixed_candidate)
@@ -449,6 +462,8 @@ class DraftJournalApplyTests(unittest.TestCase):
 
         def different_owner(info):
             metadata = read_metadata(info)
+            if stat.S_ISDIR(info.st_mode):
+                return metadata
             return replace(metadata, uid=metadata.uid + 1)
 
         # Имитируем другой UID временного файла без смены владельца на хосте.
@@ -1034,6 +1049,54 @@ class DraftJournalApplyTests(unittest.TestCase):
         self.assert_status(result, "rejected")
         self.assertIs(result.events[-1].failure, FileStepFailure.CONFLICT)
         self.assertEqual(self.process.calls, [])
+
+    def test_journal_replaced_during_forward_preparation_stops_publication(self):
+        self.save(self.file_candidate)
+        write = self.files.write_draft_file
+
+        def tamper(change, check):
+            path, = self.journals.glob("*.json")
+            path.write_bytes(b"{}")
+            return write(change, check)
+
+        with patch.object(self.files, "write_draft_file", side_effect=tamper):
+            result = self.apply()
+        self.assertTrue(result.journal_failed)
+        self.assertEqual(result.status, "rejected")
+        self.assertEqual(self.read_journal(), {})
+        self.assertEqual(self.first.read_bytes(), ORIGINAL)
+
+    def test_backup_loss_during_reverse_staging_stops_before_first_restore(self):
+        self.save(self.file_candidate)
+        stage = draft_config_files._stage
+
+        @contextmanager
+        def remove_copy(parent, content, metadata, cleanup):
+            with stage(parent, content, metadata, cleanup) as prepared:
+                if content == ORIGINAL:
+                    path, = self.backups.glob("*.json")
+                    path.unlink(missing_ok=True)
+                yield prepared
+
+        with patch.object(draft_config_files, "_stage", remove_copy):
+            result = self.apply(verify=lambda: False)
+        self.assert_status(result, "recovery_required")
+        self.assertEqual(self.second.read_bytes(), CANDIDATE)
+        self.assertEqual(self.first.read_bytes(), CANDIDATE)
+
+    def test_external_change_in_earlier_publication_blocks_all_reverse_writes(self):
+        self.save(self.mixed_candidate)
+
+        def external():
+            self.first.chmod(0o600)
+            return False
+
+        result = self.apply(mixed=True, verify=external)
+        self.assert_status(result, "recovery_required")
+        self.assertEqual(stat.S_IMODE(self.first.stat().st_mode), 0o600)
+        self.assertEqual(self.second.read_bytes(), CANDIDATE)
+        self.assertEqual(len(self.native.calls), 1)
+        self.assertEqual(len(self.process.calls), 1)
 
     def test_backup_cannot_be_used_for_compensation_after_damage(self):
         self.save(self.file_candidate)

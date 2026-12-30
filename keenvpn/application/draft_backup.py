@@ -2,6 +2,7 @@
 
 import base64
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -69,8 +70,16 @@ class DraftBackupStorage(Protocol):
         """
         ...
 
+    def pin_backup(self, backup_id: str) -> AbstractContextManager[None]:
+        """Удерживать версию на время проверки. При изменении вызвать исключение на выходе."""
+        ...
+
     def confirm(self, backup_id: str, expected_sha256: str) -> None:
         """Подтвердить читаемость, приватность и целостность опубликованной копии."""
+        ...
+
+    def read_confirmed(self, backup_id: str, expected_sha256: str) -> bytes:
+        """Вернуть исходные байты после тех же проверок, что и confirm."""
         ...
 
 
@@ -90,6 +99,7 @@ class VerifiedDraftBackup:
     draft_revision: str
     sha256: str
     files: tuple[tuple[BaselineSource, str | None, FileMetadata | None], ...] = ()
+    xray_directory: FileMetadata | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -119,6 +129,16 @@ def _file_metadata_index(changes: dict[str, object]) -> tuple[tuple[BaselineSour
         for name, entry in entries:
             files.append((which, name, None if entry is None else FileMetadata(**entry["metadata"])))
     return tuple(files)
+
+
+def _verified_backup(
+    backup_id: str, revision: str, digest: str, changes: dict[str, object],
+) -> VerifiedDraftBackup:
+    directory = changes.get(BaselineSource.XRAY_CONFIGS.value)
+    metadata = None
+    if directory is not None and directory["state"] == "present":
+        metadata = FileMetadata(**directory["metadata"])
+    return VerifiedDraftBackup(backup_id, revision, digest, _file_metadata_index(changes), metadata)
 
 
 _INVALID_CANDIDATE = ErrorDetail(
@@ -224,6 +244,65 @@ def _read_changes(original: PreparedSnapshot, candidate: PreparedSnapshot,
     return changes
 
 
+def _encode_backup(
+    stored: StoredDraftSession, backup_id: str, changes: dict[str, object], process_record: dict | None,
+) -> bytes:
+    record = {
+        "format": "keenvpn-draft-backup",
+        "schema_version": 1,
+        "backup_id": backup_id,
+        "draft_id": stored.session.draft_id,
+        "draft_revision": stored.revision,
+        "sources": changes,
+    }
+    if process_record is not None:
+        record["process_before"] = process_record
+    return json.dumps(record, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+
+
+def read_rollback_backup(
+    stored: StoredDraftSession, original: PreparedSnapshot, candidate: PreparedSnapshot,
+    storage: DraftBackupStorage, backup_id: str, digest: str, process_before: DraftProcessBackup | None,
+) -> VerifiedDraftBackup:
+    """Сверить копию с полной ревизией. Имена и байты берём только из проверенной сессии.
+
+    Собираем ожидаемую копию тем же кодеком. Из приватного файла нужны только
+    исходные метаданные. Побайтное совпадение проверяет и состав, и каждую
+    полезную нагрузку, включая отсутствие, длину, SHA-256 и base64.
+    """
+    content = storage.read_confirmed(backup_id, digest)
+    if type(content) is not bytes or hashlib.sha256(content).hexdigest() != digest:
+        raise ValueError("Копия применения не подтверждена.")
+    records = json.loads(content.decode("ascii"))["sources"]
+    changes = {}
+    for which, before in original.sources.items():
+        after = candidate.sources[which]
+        if before == after:
+            continue
+        record = records[which.value]
+        if which is BaselineSource.XRAY_CONFIGS:
+            parts = {}
+            for name in sorted(before.keys() | after.keys()):
+                if before.get(name) != after.get(name):
+                    parts[name] = None if name not in before else _file_record(
+                        BackupFile(before[name], FileMetadata(**record["parts"][name]["metadata"])),
+                    )
+            changes[which.value] = {
+                "state": "present", "metadata": FileMetadata(**record["metadata"]).export(), "parts": parts,
+            }
+        else:
+            current = before
+            if before is not None and which not in (
+                BaselineSource.KEENETIC_POLICIES, BaselineSource.KEENETIC_HOTSPOT_SETTINGS,
+            ):
+                current = BackupFile(before, FileMetadata(**record["metadata"]))
+            changes[which.value] = _record(which, current, before, after)
+    state = None if process_before is None else process_before.export()
+    if content != _encode_backup(stored, backup_id, changes, state):
+        raise ValueError("Копия расходится с исходными данными черновика.")
+    return _verified_backup(backup_id, stored.revision, digest, changes)
+
+
 def prepare_draft_backup(
     stored: StoredDraftSession, source: DraftBackupSource, storage: DraftBackupStorage,
     recheck_sources: Callable[[], ErrorDetail | None],
@@ -261,17 +340,7 @@ def prepare_draft_backup(
         return _NO_CHANGES
 
     backup_id = str(uuid4())
-    record = {
-        "format": "keenvpn-draft-backup",
-        "schema_version": 1,
-        "backup_id": backup_id,
-        "draft_id": stored.session.draft_id,
-        "draft_revision": stored.revision,
-        "sources": changes,
-    }
-    if process_record is not None:
-        record["process_before"] = process_record
-    content = json.dumps(record, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    content = _encode_backup(stored, backup_id, changes, process_record)
     expected = hashlib.sha256(content).hexdigest()
     try:
         actual = storage.save(backup_id, content)
@@ -303,4 +372,4 @@ def prepare_draft_backup(
         return _UNVERIFIED
     if confirmed is not None:
         return _UNVERIFIED
-    return VerifiedDraftBackup(backup_id, stored.revision, actual, _file_metadata_index(changes))
+    return _verified_backup(backup_id, stored.revision, actual, changes)

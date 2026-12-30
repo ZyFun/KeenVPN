@@ -1,17 +1,24 @@
 """Порядок и приватный формат журнала одной попытки применения."""
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, replace
 from enum import StrEnum
 import json
 from typing import Protocol
 
-from keenvpn.application.draft_backup import VerifiedDraftBackup
+from keenvpn.application.contract import ErrorCategory, ErrorDetail
+from keenvpn.application.draft_backup import FileMetadata, VerifiedDraftBackup
 from keenvpn.application.draft_file_apply import FilePublication, FileStepFailure
-from keenvpn.domain.manager_metadata import metadata_revision
+from keenvpn.domain.manager_metadata import metadata_revision, valid_metadata_revision
 from keenvpn.domain.source_baseline import BaselineSource
 
 
 DRAFT_JOURNAL_SCHEMA_VERSION = 3
+JOURNAL_PENDING = ErrorDetail(
+    ErrorCategory.UNSUPPORTED, "draft_apply_recovery_required",
+    "Не удалось подтвердить завершение предыдущих операций. Перед записью проверьте журнал применения.",
+)
 
 
 class DraftJournalStorage(Protocol):
@@ -25,15 +32,23 @@ class DraftJournalStorage(Protocol):
         """
         ...
 
+    def pin_journal(self, operation_id: str) -> AbstractContextManager[None]:
+        """Удерживать версию журнала. При изменении файла или истории вызвать исключение на выходе."""
+        ...
+
+    def read_pending(self, operation_id: str, expected_revision: str) -> bytes:
+        """Проверить ревизию, устойчивость и историю до выбранной попытки."""
+        ...
+
+    def next_sequence(self) -> int:
+        """Сверить историю под общей блокировкой. Только пустой истории соответствует 1."""
+        ...
+
 
 class DraftApplyJournalStorage(DraftJournalStorage, Protocol):
     """Журнал, по которому можно отказать новой попытке при незавершённой предыдущей."""
 
     def is_clear(self) -> bool: ...
-
-    def next_sequence(self) -> int:
-        """Сверить историю и определить номер новой попытки под общей блокировкой."""
-        ...
 
     def last_applied_parts(self) -> tuple[int, ...] | None:
         """Вернуть номера частей для последнего подтверждённого diff или None.
@@ -118,6 +133,50 @@ class DraftStageEvent:
         }
 
 
+def _publication(value: dict, after: str | None) -> FilePublication:
+    parent = tuple(value["parent_identity"])
+    if len(parent) != 2 or any(type(item) is not int or item < 0 for item in parent):
+        raise ValueError("Некорректная идентичность каталога.")
+    if after is None:
+        return FilePublication(parent, None, None)
+    version = tuple(value["version"])
+    if (len(version) != 5 or any(type(item) is not int or item < 0 for item in version)
+            or version[0] != parent[0]):
+        raise ValueError("Некорректная версия публикации.")
+    return FilePublication(parent, FileMetadata(**value["metadata"]), version)
+
+
+class PublicationHistory:
+    """Проверка последовательности публикаций без чтения работающей системы."""
+
+    def __init__(self) -> None:
+        self._xray_directory = None
+        self._directories = set()
+        self._active = {}
+
+    def accept(
+        self, source: BaselineSource, part: int | None, parent: tuple[int, int], version: tuple[int, ...] | None,
+    ) -> bool:
+        if source is BaselineSource.XRAY_CONFIGS:
+            if self._xray_directory is None:
+                self._xray_directory = parent
+            if parent != self._xray_directory:
+                return False
+        if parent in self._active.values():
+            return False
+        self._directories.add(parent)
+        if version is None:
+            self._active.pop((source, part), None)
+            return True
+        identity = version[:2]
+        if identity in self._directories or identity in self._active.values():
+            return False
+        # Новый файл уже существует при замене. Старый inode освобождается
+        # только после неё, затем его вправе занять следующая публикация.
+        self._active[source, part] = identity
+        return True
+
+
 class DraftJournal:
     """Один писатель под общей блокировкой. После отказа запись прекращается."""
 
@@ -147,15 +206,76 @@ class DraftJournal:
         self.confirmed_events = 0
         self.failed = False
 
+    def _encode(self, status: DraftJournalStatus | None = None) -> bytes:
+        return json.dumps({
+            **self._header,
+            "status": status or "in_progress",
+            "events": [event._export() for event in self.events],
+        }, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+
+    def resume_forward(
+        self, content: bytes, events: list[dict], intents: list[DraftStageEvent],
+    ) -> None:
+        """Принять только подтверждённые пары с начала плана до первого отказа.
+
+        Восстанавливаем намерения из ревизии, а из журнала берём только
+        подтверждения. Сверка всего файла проверяет также схему, точные типы,
+        порядок, отсутствие лишних полей, незаконченных и обратных действий.
+        """
+        if self.events or self._revision is not None or not events or len(events) % 2:
+            raise ValueError("Нет завершённого префикса применения.")
+        for index, result in enumerate(events[1::2]):
+            intent = intents[index]
+            failure = None if result["failure"] is None else FileStepFailure(result["failure"])
+            cleanup = result["cleanup_failed"]
+            if (failure is FileStepFailure.UNCONFIRMED or type(cleanup) is not bool
+                    or (cleanup and intent.stage is not DraftStage.FILE)
+                    or ((failure or cleanup) and index + 1 != len(events) // 2)):
+                raise ValueError("Неопределённый итог применения.")
+            publication = revision = None
+            if not failure and intent.stage is DraftStage.FILE:
+                publication = _publication(result["publication"], intent.after_sha256)
+            if not failure and intent.stage is DraftStage.PROCESS:
+                revision = result["process_revision"]
+                if not valid_metadata_revision(revision) or revision == self._header["process"]["before"]["revision"]:
+                    raise ValueError("Нет подтверждения перехода службы.")
+            self.events.extend((intent, replace(
+                intent, phase="finished", failure=failure, cleanup_failed=cleanup,
+                publication=publication, process_revision=revision,
+            )))
+        if self._encode() != content or self.events[1].failure is not None:
+            raise ValueError("Журнал не подтверждает изменения этой попытки.")
+        self._revision = metadata_revision(content)
+        self.confirmed_events = len(self.events)
+
+    def while_pinned(self, check: Callable[[], FileStepFailure | None]) -> FileStepFailure | None:
+        """Запретить запись журнала, если его версия изменилась во время сверки."""
+        try:
+            with self._storage.pin_journal(self._operation_id):
+                try:
+                    return check()
+                except Exception:
+                    return FileStepFailure.READ_FAILED
+        except Exception:
+            self.failed = True
+            return FileStepFailure.READ_FAILED
+
+    def check_current(self) -> FileStepFailure | None:
+        """Не продолжать запись после подмены журнала или потери истории."""
+        try:
+            content = self._storage.read_pending(self._operation_id, self._revision)
+            if type(content) is bytes and metadata_revision(content) == self._revision:
+                return None
+        except Exception:
+            pass
+        self.failed = True
+        return FileStepFailure.READ_FAILED
+
     def persist(self, status: DraftJournalStatus | None = None) -> bool:
         if self.failed:
             return False
         try:
-            content = json.dumps({
-                **self._header,
-                "status": status or "in_progress",
-                "events": [event._export() for event in self.events],
-            }, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+            content = self._encode(status)
             expected = metadata_revision(content)
             actual = self._storage.save(self._operation_id, content, self._revision)
         except Exception:

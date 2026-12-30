@@ -3,15 +3,15 @@
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import hashlib
-import re
 
 from keenvpn.application.contract import CheckStatus, ErrorCategory, ErrorDetail, invalid_command
 from keenvpn.application.draft_apply import run_draft_apply
+from keenvpn.application.draft_apply_scope import check_file_apply_scope
 from keenvpn.application.draft_backup import DraftBackupStorage
 from keenvpn.application.draft_diff import DraftDiffView
 from keenvpn.application.draft_diff_changes import DiffEntry, DiffOperation
 from keenvpn.application.draft_file_apply import DraftFileApplyRejection, FileStepFailure
-from keenvpn.application.draft_journal import DraftApplyJournalStorage
+from keenvpn.application.draft_journal import DraftApplyJournalStorage, JOURNAL_PENDING
 from keenvpn.application.draft_journal_apply import (
     DraftJournalApplyResult, DraftJournalFileSource, _run_draft_journal_apply,
 )
@@ -24,21 +24,10 @@ from keenvpn.application.saved_draft import (
 from keenvpn.application.xray_candidate import (
     MAX_ASSET_BYTES, MAX_TOTAL_ASSET_BYTES, InstalledXrayPort, candidate_geo_references,
 )
-from keenvpn.domain.config_document import parse_strict_json_object
-from keenvpn.domain.draft_candidate_state import DraftCandidateState
 from keenvpn.domain.draft_session import StoredDraftSession
-from keenvpn.domain.draft_snapshot import prepare_snapshot
 from keenvpn.domain.routing import GeoDatabase
 from keenvpn.domain.source_baseline import BaselineSource
 
-_NETWORK_BLOCKED = ErrorDetail(
-    ErrorCategory.UNSUPPORTED, "draft_network_apply_blocked",
-    "Изменение может повлиять на сеть. Для применения нужен проверенный временный откат.",
-)
-_UNKNOWN_SOURCE_CHANGES = ErrorDetail(
-    ErrorCategory.UNSUPPORTED, "draft_unknown_source_changes",
-    "Изменились источники неизвестного формата. Черновик доступен только для просмотра.",
-)
 _CHECK_REQUIRED = ErrorDetail(
     ErrorCategory.UNSUPPORTED, "draft_apply_check_required",
     "Для применения нужны успешная статическая проверка и проверка установленным Xray.",
@@ -51,46 +40,7 @@ _ASSETS_CHANGED = ErrorDetail(
     ErrorCategory.SOURCE_FAILED, "draft_apply_assets_changed",
     "Не удалось подтвердить ревизии геобаз проверенного кандидата.",
 )
-_JOURNAL_PENDING = ErrorDetail(
-    ErrorCategory.UNSUPPORTED, "draft_apply_recovery_required",
-    "Не удалось подтвердить завершение предыдущих операций. Перед записью проверьте журнал применения.",
-)
-_NO_CHANGES = ErrorDetail(ErrorCategory.UNSUPPORTED, "draft_backup_no_changes", "В черновике нет изменений.")
 _NO_CANDIDATE = ErrorDetail(ErrorCategory.UNSUPPORTED, "draft_candidate_missing", "В черновике нет полного кандидата.")
-
-# Сравниваем лексемы, сохраняя текст ключей, значений и порядок, включая
-# экранирование и запись чисел. Игнорируются только пробелы строгого JSON.
-_JSON_TOKENS = re.compile(rb'"(?:[^"\\]|\\.)*"|[{}\[\],:]|[^"{}\[\],: \t\r\n]+', re.DOTALL)
-
-
-def _only_json_whitespace(before: bytes, after: bytes) -> bool:
-    try:
-        for content in (before, after):
-            parse_strict_json_object(content.decode("utf-8"), comments=False)
-    except ValueError:
-        return False
-    return _JSON_TOKENS.findall(before) == _JSON_TOKENS.findall(after)
-
-
-def _check_scope(state: DraftCandidateState) -> ErrorDetail | None:
-    """До временного отката допустить только правку пробелов существующих частей Xray."""
-    if state.has_unknown_source_changes():
-        return _UNKNOWN_SOURCE_CHANGES
-    before = prepare_snapshot(state.original, require_sorted_parts=True)
-    after = prepare_snapshot(state.snapshot, require_sorted_parts=True)
-    if before is None or after is None:
-        return _NETWORK_BLOCKED
-    if before.sources == after.sources:
-        return _NO_CHANGES
-    xray = BaselineSource.XRAY_CONFIGS
-    if any(before.sources[source] != after.sources[source] for source in BaselineSource if source is not xray):
-        return _NETWORK_BLOCKED
-    old, new = before.sources[xray], after.sources[xray]
-    if old is None or new is None or old.keys() != new.keys():
-        return _NETWORK_BLOCKED
-    if any(old[name] != new[name] and not _only_json_whitespace(old[name], new[name]) for name in old):
-        return _NETWORK_BLOCKED
-    return None
 
 
 def _checks_passed(report: SavedDraftCheckView) -> bool:
@@ -146,9 +96,9 @@ class ApplySavedDraftHandler:
     def check_journal(self) -> ErrorDetail | None:
         """Проверить завершение всех операций записи в приватном журнале."""
         try:
-            return None if self._journal.is_clear() is True else _JOURNAL_PENDING
+            return None if self._journal.is_clear() is True else JOURNAL_PENDING
         except Exception:
-            return _JOURNAL_PENDING
+            return JOURNAL_PENDING
 
     def _check_before_baseline(self) -> ErrorDetail | None:
         """Проверить размещение и предыдущие операции под общей блокировкой."""
@@ -159,7 +109,7 @@ class ApplySavedDraftHandler:
         try:
             parts = self._journal.last_applied_parts()
         except Exception:
-            return _JOURNAL_PENDING
+            return JOURNAL_PENDING
         if parts is None:
             return None
         return DraftDiffView(tuple(
@@ -181,7 +131,7 @@ class ApplySavedDraftHandler:
             diff = self._compare.execute(CompareSavedDraft(draft_id=draft_id, expected_revision=expected_revision))
             if not diff.succeeded:
                 return diff.error
-            rejection = _check_scope(state)
+            rejection = check_file_apply_scope(state)
             if rejection is None and not _checks_passed(checks):
                 rejection = _CHECK_REQUIRED
             return DraftApplyPreview(checks, diff.data, rejection, draft_id, stored.revision)
@@ -227,7 +177,7 @@ class ApplySavedDraftHandler:
             state = stored.session.candidate
             if state is None:
                 return _NO_CANDIDATE
-            error = _check_scope(state)
+            error = check_file_apply_scope(state)
             if error is not None:
                 return error
             checks = self._checks(stored)

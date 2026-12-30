@@ -1,11 +1,15 @@
 """Устойчивый журнал применения в выделенном приватном каталоге."""
 
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 import os
 
 from keenvpn.adapters.draft_operation_files import ApplyPrivateFile
+from keenvpn.adapters.router_sources import XRAY_PART_LIMIT
 from keenvpn.application.draft_file_apply import FileStepFailure
-from keenvpn.application.draft_journal import DRAFT_JOURNAL_SCHEMA_VERSION, DraftJournalStatus, DraftStage, StageDirection
+from keenvpn.application.draft_journal import (
+    DRAFT_JOURNAL_SCHEMA_VERSION, DraftJournalStatus, DraftStage, PublicationHistory, StageDirection,
+)
 from keenvpn.domain.config_document import parse_strict_json_object
 from keenvpn.domain.draft_session import valid_draft_id
 from keenvpn.domain.manager_metadata import valid_metadata_revision
@@ -40,6 +44,7 @@ def _valid_publication(publication: object) -> bool:
     return (
         _integer_tuple(publication["parent_identity"], 2) and _integer_tuple(publication["version"], 5)
         and publication["parent_identity"][0] == publication["version"][0]
+        and len(b"{}") <= publication["version"][4] <= XRAY_PART_LIMIT
         and type(metadata) is dict and metadata.keys() == {"mode", "uid", "gid"}
         and all(type(value) is int and value >= 0 for value in metadata.values()) and metadata["mode"] <= 0o7777
     )
@@ -61,7 +66,7 @@ def _valid_event(event: object) -> bool:
                                         FileStepFailure.WRITE_FAILED)
             or event["cleanup_failed"] is not False or event["process_revision"] is not None):
         return False
-    if event["stage"] in (*_VERIFICATIONS, DraftStage.CLOSE_DRAFT):
+    if event["stage"] in (*_VERIFICATIONS, DraftStage.CLOSE_DRAFT, DraftStage.VERIFY_RESTORED_ROUTE):
         return all(event[key] is None for key in ("source", "part_index", "before_sha256", "after_sha256", "publication"))
     if event["stage"] != DraftStage.FILE or not _valid_xray_replacement(event):
         return False
@@ -72,6 +77,25 @@ def _valid_event(event: object) -> bool:
 
 def _stages(events: list[dict]) -> tuple:
     return tuple(event["stage"] for event in events)
+
+
+def _consistent_publications(finished: list[dict]) -> bool:
+    """Сверить версии и размеры частей в пределах одной попытки меню."""
+    history = PublicationHistory()
+    sizes = {}
+    digests = {}
+    for event in finished:
+        publication = event["publication"]
+        if publication is None:
+            continue
+        version = tuple(publication["version"])
+        digest = event["after_sha256"]
+        if sizes.setdefault(digest, version[4]) != version[4] or digests.setdefault(version, digest) != digest:
+            return False
+        if not history.accept(BaselineSource.XRAY_CONFIGS, event["part_index"],
+                              tuple(publication["parent_identity"]), version):
+            return False
+    return True
 
 
 def _finished_events(events: object, status: str, file_plan: object, diff_parts: object) -> bool:
@@ -95,7 +119,7 @@ def _finished_events(events: object, status: str, file_plan: object, diff_parts:
     finished = events[1::2]
     forward = [event for event in finished if event["direction"] == StageDirection.APPLY]
     reverse = [event for event in finished if event["direction"] == StageDirection.COMPENSATE]
-    if forward + reverse != finished or not forward:
+    if forward + reverse != finished or not forward or not _consistent_publications(finished):
         return False
     file_count = sum(event["stage"] == DraftStage.FILE for event in forward)
     changes = forward[:file_count]
@@ -110,20 +134,26 @@ def _finished_events(events: object, status: str, file_plan: object, diff_parts:
     if status == DraftJournalStatus.APPLIED:
         return (not reverse and verificators == (*_VERIFICATIONS, DraftStage.CLOSE_DRAFT)
                 and all(failure is None for failure in failures))
-    if failures[-1] is None or any(failure is not None for failure in failures[:-1]):
+    if any(failure is not None for failure in failures[:-1]):
         return False
     if status == DraftJournalStatus.REJECTED:
-        return not reverse and len(forward) == 1 and not verificators
+        return failures[-1] is not None and not reverse and len(forward) == 1 and not verificators
     if status != DraftJournalStatus.COMPENSATED or verificators != _VERIFICATIONS[:len(verificators)]:
         return False
     if changes[-1]["failure"] is not None:
         changes = changes[:-1]
-    if not changes or len(reverse) != len(changes) + 2 or any(event["failure"] is not None for event in reverse):
+    if not changes or any(event["failure"] is not None for event in reverse):
         return False
-    if reverse[0]["stage"] != DraftStage.VERIFY or reverse[-1]["stage"] != DraftStage.VERIFY:
+    # Явный возврат сохранённого префикса всегда включает проверку исходного режима.
+    checks = (DraftStage.VERIFY_RESTORED_ROUTE, DraftStage.VERIFY)
+    tail = _stages(reverse[1 + len(changes):])
+    if tail != checks and (failures[-1] is None or tail != (DraftStage.VERIFY,)):
         return False
-    for change, undo in zip(reversed(changes), reverse[1:-1], strict=True):
+    if reverse[0]["stage"] != DraftStage.VERIFY:
+        return False
+    for change, undo in zip(reversed(changes), reverse[1:1 + len(changes)], strict=True):
         if (undo["stage"] != DraftStage.FILE or undo["part_index"] != change["part_index"]
+                or undo["publication"]["metadata"] != change["publication"]["metadata"]
                 or undo["after_sha256"] != change["before_sha256"] or undo["before_sha256"] != change["after_sha256"]):
             return False
     return True
@@ -188,6 +218,27 @@ class DraftJournalFiles:
         """Сверить результаты прежних операций записи существующих частей Xray."""
         return self._scan() is not None
 
+    def pin_journal(self, operation_id: str) -> AbstractContextManager[None]:
+        if not valid_draft_id(operation_id):
+            raise _JournalStorageError()
+        journal = _JournalFile(self._directory, f"journal-{operation_id}.json", self._parent_identity)
+        return journal.pin_version(history=True)
+
+    def read_pending(self, operation_id: str, expected_revision: str) -> bytes:
+        """Подтвердить выбранную попытку и отсутствие конкурирующей истории."""
+        if not valid_draft_id(operation_id):
+            raise _JournalStorageError()
+        name = f"journal-{operation_id}.json"
+        journal = _JournalFile(self._directory, name, self._parent_identity)
+        prior = self._scan(except_name=name)
+        content = journal.read_confirmed(expected_revision)
+        sequence = parse_strict_json_object(content.decode("ascii"), comments=False)["sequence"]
+        if prior is None or (sequence is None and prior) or (
+            sequence is not None and (type(sequence) is not int or sequence != len(prior) + 1)
+        ):
+            raise _JournalStorageError()
+        return content
+
     def next_sequence(self) -> int:
         """Получить номер новой попытки под общей блокировкой сессии."""
         confirmed = self._scan()
@@ -203,14 +254,14 @@ class DraftJournalFiles:
         last = max((sequence for sequence, parts in confirmed.items() if parts is not None), default=0)
         return confirmed.get(last)
 
-    def _scan(self) -> dict[int, tuple[int, ...] | None] | None:
+    def _scan(self, *, except_name: str | None = None) -> dict[int, tuple[int, ...] | None] | None:
         directory_guard = _JournalFile(self._directory, "scan", self._parent_identity)
         confirmed = {}
         with directory_guard._locked_directory(sync_parent=True) as directory:
             if directory is None:
                 return confirmed
             for name in os.listdir(directory):
-                if not name.startswith("journal-"):
+                if name == except_name or not name.startswith("journal-"):
                     continue
                 if not name.endswith(".json") or not valid_draft_id(name[8:-5]):
                     return None
@@ -221,4 +272,4 @@ class DraftJournalFiles:
                 journal._confirm(directory, stored.revision)
                 confirmed[stored.sequence] = stored.applied_parts
             directory_guard._check_identity(directory)
-            return confirmed
+            return confirmed if max(confirmed, default=0) == len(confirmed) else None

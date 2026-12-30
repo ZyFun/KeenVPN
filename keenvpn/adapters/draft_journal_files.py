@@ -3,16 +3,20 @@
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 import os
+from typing import NoReturn
 
 from keenvpn.adapters.draft_operation_files import ApplyPrivateFile
+from keenvpn.adapters.private_files import StoreFailure
 from keenvpn.adapters.router_sources import XRAY_PART_LIMIT
 from keenvpn.application.draft_file_apply import FileStepFailure
 from keenvpn.application.draft_journal import (
-    DRAFT_JOURNAL_SCHEMA_VERSION, DraftJournalStatus, DraftStage, PublicationHistory, StageDirection,
+    DRAFT_JOURNAL_SCHEMA_VERSION, DraftJournalBusy, DraftJournalStatus, DraftStage, PendingJournal,
+    PublicationHistory, StageDirection,
 )
+from keenvpn.application.ports import StoreReason
 from keenvpn.domain.config_document import parse_strict_json_object
 from keenvpn.domain.draft_session import valid_draft_id
-from keenvpn.domain.manager_metadata import valid_metadata_revision
+from keenvpn.domain.manager_metadata import metadata_revision, valid_metadata_revision
 from keenvpn.domain.source_baseline import MAX_BASELINE_PARTS, BaselineSource
 
 
@@ -24,6 +28,11 @@ class _JournalStorageError(Exception):
 
 class _JournalFile(ApplyPrivateFile):
     error_type = _JournalStorageError
+
+    def _raise(self, failure: StoreFailure, reason: StoreReason | str | None = None) -> NoReturn:
+        if failure is StoreFailure.BUSY:
+            raise DraftJournalBusy() from None
+        super()._raise(failure, reason)
 
 
 _FILE_PLAN_FIELDS = ("source", "part_index", "before_sha256", "after_sha256")
@@ -162,6 +171,8 @@ def _finished_events(events: object, status: str, file_plan: object, diff_parts:
 @dataclass(frozen=True, slots=True, repr=False)
 class _StoredJournalStatus:
     revision: str
+    draft_revision: str | None
+    receipt_required: bool
     sequence: int | None
     applied_parts: tuple[int, ...] | None
 
@@ -178,14 +189,28 @@ class _JournalStatusFile(_JournalFile):
             and document.get("operation_id") == operation_id and document.get("backup_id") == operation_id
             and valid_draft_id(document.get("draft_id"))
             and all(valid_metadata_revision(document.get(key)) for key in ("draft_revision", "backup_sha256"))
-            and type(sequence) is int and sequence > 0
+            and type(sequence) is int and sequence > 0 and "pending_check" not in document
             and "process" in document and document["process"] is None
             and _finished_events(document.get("events"), status, document.get("file_plan"), diff_parts)
         )
         return _StoredJournalStatus(
-            stored.revision, sequence if finished else None,
+            stored.revision, document.get("draft_revision"), _requires_receipt(document), sequence if finished else None,
             tuple(diff_parts) if finished and status == DraftJournalStatus.APPLIED else None,
         )
+
+
+def _requires_receipt(document: dict) -> bool:
+    # Старый формат схемы 3 не содержал этого поля. Отсутствие файла
+    # подтверждения само по себе не переводит новую попытку в старый формат.
+    if "receipt_required" not in document:
+        return False
+    if document["receipt_required"] is not True:
+        raise _JournalStorageError()
+    return True
+
+
+def _receipt(draft: str, journal: str) -> bytes:
+    return f"{draft} {journal}".encode("ascii")
 
 
 class DraftJournalFiles:
@@ -212,7 +237,59 @@ class DraftJournalFiles:
             raise _JournalStorageError()
         journal = _JournalFile(self._directory, f"journal-{operation_id}.json", self._parent_identity)
         journal._decode(content)
-        return journal._write_file(content, expected_revision)
+        # Доверенный писатель передаёт новые байты из памяти. Независимую
+        # запись нельзя достраивать из обнаруженного после сбоя файла.
+        document = parse_strict_json_object(content.decode("ascii"), comments=False)
+        if not _requires_receipt(document):
+            # Не придавать старому журналу доверие новой попытки при дозаписи.
+            return journal._write_file(content, expected_revision)
+        draft = document.get("draft_revision")
+        if not valid_metadata_revision(draft):
+            raise _JournalStorageError()
+        receipt = self._receipt_file(operation_id)
+        previous = None if expected_revision is None else metadata_revision(_receipt(draft, expected_revision))
+        expected = metadata_revision(content)
+        proof = _receipt(draft, expected)
+        with journal._locked_directory(create=expected_revision is None, sync_parent=True) as directory:
+            if directory is None:
+                raise _JournalStorageError()
+            journal._check_revision(directory, expected_revision)
+            receipt._check_revision(directory, previous)
+            journal._remove_stale(directory)
+            receipt._remove_stale(directory)
+            journal._replace(directory, content, expected_revision)
+            receipt._replace(directory, proof, previous)
+            journal._check_revision(directory, expected)
+        return expected
+
+    def _receipt_file(self, operation_id: str) -> _JournalFile:
+        return _JournalFile(self._directory, f"receipt-{operation_id}", self._parent_identity)
+
+    def _receipt_revisions(self, directory: int, operation_id: str, revision: str) -> tuple[str, str] | None:
+        saved = self._receipt_file(operation_id)._read(directory)
+        if saved is None:
+            return None
+        draft, expected = saved.content.decode("ascii").split(" ")
+        if not valid_metadata_revision(draft) or revision != expected:
+            raise _JournalStorageError()
+        return draft, expected
+
+    def inspect_pending(self) -> PendingJournal | None:
+        """Не подтверждать запись через fsync при простом входе в меню."""
+        pending = []
+        prior = self._scan(pending=pending)
+        if prior is None or len(pending) > 1:
+            raise _JournalStorageError()
+        if not pending:
+            return None
+        record = pending[0]
+        document = parse_strict_json_object(record.content.decode("ascii"), comments=False)
+        sequence = document.get("sequence")
+        if (sequence is None and prior) or (
+            sequence is not None and (type(sequence) is not int or sequence != len(prior) + 1)
+        ):
+            raise _JournalStorageError()
+        return record
 
     def is_clear(self) -> bool:
         """Сверить результаты прежних операций записи существующих частей Xray."""
@@ -232,7 +309,13 @@ class DraftJournalFiles:
         journal = _JournalFile(self._directory, name, self._parent_identity)
         prior = self._scan(except_name=name)
         content = journal.read_confirmed(expected_revision)
-        sequence = parse_strict_json_object(content.decode("ascii"), comments=False)["sequence"]
+        proof = self._receipt_file(operation_id)._read_file()
+        document = parse_strict_json_object(content.decode("ascii"), comments=False)
+        if _requires_receipt(document) != (proof is not None):
+            raise _JournalStorageError()
+        if proof is not None and proof.content != _receipt(document["draft_revision"], expected_revision):
+            raise _JournalStorageError()
+        sequence = document["sequence"]
         if prior is None or (sequence is None and prior) or (
             sequence is not None and (type(sequence) is not int or sequence != len(prior) + 1)
         ):
@@ -254,22 +337,46 @@ class DraftJournalFiles:
         last = max((sequence for sequence, parts in confirmed.items() if parts is not None), default=0)
         return confirmed.get(last)
 
-    def _scan(self, *, except_name: str | None = None) -> dict[int, tuple[int, ...] | None] | None:
+    def _scan(
+        self, *, except_name: str | None = None, pending: list[PendingJournal] | None = None,
+    ) -> dict[int, tuple[int, ...] | None] | None:
         directory_guard = _JournalFile(self._directory, "scan", self._parent_identity)
         confirmed = {}
-        with directory_guard._locked_directory(sync_parent=True) as directory:
+        with directory_guard._locked_directory(sync_parent=pending is None) as directory:
             if directory is None:
                 return confirmed
-            for name in os.listdir(directory):
+            names = set(os.listdir(directory))
+            for name in names:
+                if name.startswith("receipt-") and f"journal-{name[8:]}.json" not in names:
+                    return None
                 if name == except_name or not name.startswith("journal-"):
                     continue
                 if not name.endswith(".json") or not valid_draft_id(name[8:-5]):
                     return None
                 journal = _JournalStatusFile(self._directory, name, self._parent_identity)
                 stored = journal._read(directory)
-                if stored is None or stored.sequence is None or stored.sequence in confirmed:
+                if stored is None or stored.sequence in confirmed:
                     return None
-                journal._confirm(directory, stored.revision)
-                confirmed[stored.sequence] = stored.applied_parts
+                operation_id = name[8:-5]
+                try:
+                    revisions = self._receipt_revisions(directory, operation_id, stored.revision)
+                except (ValueError, _JournalStorageError):
+                    return None
+                if revisions is not None and (not stored.receipt_required or revisions[0] != stored.draft_revision):
+                    return None
+                if stored.sequence is not None and stored.receipt_required and revisions is None:
+                    return None
+                if stored.sequence is None:
+                    if pending is None:
+                        return None
+                    current = _JournalFile(self._directory, name, self._parent_identity)
+                    content = current._check_revision(directory, stored.revision).content
+                    pending.append(PendingJournal(operation_id, content, *(revisions or (None, None))))
+                else:
+                    if pending is None:
+                        journal._confirm(directory, stored.revision)
+                    confirmed[stored.sequence] = stored.applied_parts
+            if names != set(os.listdir(directory)):
+                return None
             directory_guard._check_identity(directory)
             return confirmed if max(confirmed, default=0) == len(confirmed) else None

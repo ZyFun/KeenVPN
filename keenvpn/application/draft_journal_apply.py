@@ -212,7 +212,7 @@ def _run_draft_journal_apply(
     check_candidate: Callable[[StoredDraftSession], ErrorDetail | None],
     check_before_baseline: Callable[[], ErrorDetail | None] | None = None,
     check_before_publication: Callable[[], FileStepFailure | None] | None = None,
-    next_session_sequence: Callable[[], int] | None = None,
+    next_session_sequence: Callable[[], int] | None = None, expected_sequence: int | None = None,
     native: DraftNativePort | None = None, process: DraftProcessPort | None = None,
     process_change: ProcessChange | None = None,
     requires_network_verification: bool = False, verify_restored: Callable[[], bool] | None = None,
@@ -227,12 +227,15 @@ def _run_draft_journal_apply(
     выполняется только со сторожем, до закрытия сессии и под тем же замком.
     Адаптеры изменяют только собственный ресурс.
     При подключённом next_session_sequence сессия точечной правки существующих
-    частей Xray получает номер попытки и завершается после проверки записи
-    и копии. Номер и завершение сессии защищены той же блокировкой.
+    частей Xray получает подтверждённый в меню номер expected_sequence
+    и завершается после проверки записи и копии. Номер сверяется при
+    подготовке плана под той же блокировкой до создания копии.
     При неопределённом исходе требуется отдельная сверка перед восстановлением.
     """
     if (
         not callable(verify) or not callable(check_candidate)
+        or (next_session_sequence is None) != (expected_sequence is None)
+        or (expected_sequence is not None and (type(expected_sequence) is not int or expected_sequence < 1))
         or (process_change is not None and not _valid_process_change(process_change))
         or type(requires_network_verification) is not bool
         or (verify_restored is not None and not callable(verify_restored))
@@ -299,6 +302,8 @@ def _run_draft_journal_apply(
                 sequence = next_session_sequence()
                 if type(sequence) is not int or sequence < 1:
                     return _PREFLIGHT_FAILED
+                if sequence != expected_sequence:
+                    return DRAFT_CHANGED
             for source in _NATIVE_SOURCES:
                 before, after = original.sources[source], candidate.sources[source]
                 if before != after:

@@ -22,7 +22,7 @@ from keenvpn.application.xray_candidate import (
     InstalledXrayPort, candidate_geo_references,
 )
 from keenvpn.domain.draft_candidate_state import DraftCandidateState
-from keenvpn.domain.draft_snapshot import DraftDiffSnapshot
+from keenvpn.domain.draft_snapshot import DraftDiffSnapshot, prepare_snapshot
 from keenvpn.domain.routing import GeoDatabase
 from keenvpn.domain.xkeen_config import XKeenList, XKeenListName, parse_xkeen_init
 
@@ -215,6 +215,29 @@ class CheckSavedDraftHandler(_SavedDraft):
             return succeeded(operation_id, name, CheckView("installed_xray_candidate", CheckStatus.NOT_CHECKED,
                 False, "candidate_binary_input_unsupported"))
         return result
+
+    def check_original(self, command: CheckSavedDraft) -> SavedDraftCheckView | ErrorDetail:
+        """Проверить копируемые назад байты по исходным отпечаткам сессии.
+
+        Во время возврата действующий каталог может содержать часть новых
+        файлов. Его фактическую версию отдельно сверяет сценарий восстановления
+        непосредственно до и после проверки этого снимка.
+        """
+        state = self._load(command, CheckSavedDraft)
+        if isinstance(state, ErrorDetail):
+            return state
+        original = prepare_snapshot(state.original, require_sorted_parts=True)
+        if original is None:
+            return _STATIC_INPUT
+        checks = CheckSavedDraftHandler(
+            self._store, original, self._geodata, self._assets, self._catalogs, self._tester,
+            operation_ids=self._operation_ids,
+        )
+        static = checks._static(state.original, state.geo_revisions, command)
+        if not static.succeeded:
+            return static.error
+        binary = checks._binary(state.original, state.geo_revisions, command)
+        return SavedDraftCheckView(static.data, None, binary.data, binary.error)
 
     def execute(self, command: CheckSavedDraft) -> Result[SavedDraftCheckView]:
         operation_id, name = self._operation_ids(), CheckSavedDraft.name

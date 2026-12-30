@@ -15,6 +15,7 @@ from keenvpn.application.draft_journal import DraftApplyJournalStorage, JOURNAL_
 from keenvpn.application.draft_journal_apply import (
     DraftJournalApplyResult, DraftJournalFileSource, _run_draft_journal_apply,
 )
+from keenvpn.application.draft_recovery import DraftRecoveryHandler
 from keenvpn.application.draft_session import DRAFT_CHANGED, draft_revision_token
 from keenvpn.application.ports import DraftApplyLock, DraftSessionReader, GeoDatabaseSource
 from keenvpn.application.saved_draft import (
@@ -43,6 +44,17 @@ _ASSETS_CHANGED = ErrorDetail(
 _NO_CANDIDATE = ErrorDetail(ErrorCategory.UNSUPPORTED, "draft_candidate_missing", "В черновике нет полного кандидата.")
 
 
+def _required_assets(configs, revisions: tuple[GeoDatabase, ...]) -> tuple[GeoDatabase, ...] | None:
+    dependencies = candidate_geo_references(configs)
+    if not isinstance(dependencies, tuple):
+        return None
+    expected = {(item.kind, item.reference): item for item in revisions}
+    try:
+        return tuple(expected[key] for key in dict.fromkeys((kind, name) for kind, name, _ in dependencies))
+    except KeyError:
+        return None
+
+
 def _checks_passed(report: SavedDraftCheckView) -> bool:
     return (
         report.static_error is None and report.binary_error is None
@@ -60,6 +72,7 @@ class DraftApplyPreview:
     rejection: ErrorDetail | None
     _draft_id: str = field(repr=False)
     _revision: str = field(repr=False)
+    _sequence: int = field(repr=False)
 
 
 class ApplySavedDraftHandler:
@@ -79,6 +92,9 @@ class ApplySavedDraftHandler:
         self._compare = CompareSavedDraftHandler(store, files)
         self._assets = assets
         self._readiness = readiness
+        self.recovery = DraftRecoveryHandler(
+            lambda: lock.lock_for_apply(), journal, files, backup, lambda: self._ready() is None, self._check_original,
+        )
 
     def _ready(self) -> ErrorDetail | None:
         try:
@@ -134,7 +150,11 @@ class ApplySavedDraftHandler:
             rejection = check_file_apply_scope(state)
             if rejection is None and not _checks_passed(checks):
                 rejection = _CHECK_REQUIRED
-            return DraftApplyPreview(checks, diff.data, rejection, draft_id, stored.revision)
+            try:
+                sequence = self._journal.next_sequence()
+            except Exception:
+                return JOURNAL_PENDING
+            return DraftApplyPreview(checks, diff.data, rejection, draft_id, stored.revision, sequence)
 
         def lock_release_failed(result: DraftApplyPreview | ErrorDetail) -> DraftFileApplyRejection:
             error = result if isinstance(result, ErrorDetail) else result.rejection or _APPLY_UNAVAILABLE
@@ -145,6 +165,16 @@ class ApplySavedDraftHandler:
             check_before_baseline=self._check_before_baseline,
             on_lock_release_error=lock_release_failed,
         )
+
+    def _check_original(self, stored: StoredDraftSession) -> Callable[[], bool] | None:
+        report = self._check.check_original(CheckSavedDraft(
+            draft_id=stored.session.draft_id, expected_revision=draft_revision_token(stored.revision),
+        ))
+        if isinstance(report, ErrorDetail) or not _checks_passed(report):
+            return None
+        state = stored.session.candidate
+        assets = _required_assets(state.original.xray_configs, state.geo_revisions)
+        return None if assets is None else lambda: self._verify_assets(assets)
 
     def _verify_assets(self, expected: tuple[GeoDatabase, ...]) -> bool:
         """Перечитать именно зависимости проверенного кандидата перед публикацией."""
@@ -172,7 +202,13 @@ class ApplySavedDraftHandler:
 
         def check_candidate(stored: StoredDraftSession) -> ErrorDetail | None:
             nonlocal assets
-            if stored.revision != preview._revision:
+            # После чужого применения и подтверждённого возврата исходные
+            # байты и ревизия сессии могут снова совпасть с показанными.
+            try:
+                sequence = self._journal.next_sequence()
+            except Exception:
+                return JOURNAL_PENDING
+            if stored.revision != preview._revision or sequence != preview._sequence:
                 return DRAFT_CHANGED
             state = stored.session.candidate
             if state is None:
@@ -185,13 +221,8 @@ class ApplySavedDraftHandler:
                 return checks
             if not _checks_passed(checks):
                 return _CHECK_REQUIRED
-            dependencies = candidate_geo_references(state.snapshot.xray_configs)
-            if not isinstance(dependencies, tuple):
-                return _CHECK_REQUIRED
-            expected = {(item.kind, item.reference): item for item in state.geo_revisions}
-            try:
-                assets = tuple(expected[key] for key in dict.fromkeys((kind, name) for kind, name, _ in dependencies))
-            except KeyError:
+            assets = _required_assets(state.snapshot.xray_configs, state.geo_revisions)
+            if assets is None:
                 return _ASSETS_CHANGED
             return None if self._verify_assets(assets) else _ASSETS_CHANGED
 
@@ -205,5 +236,5 @@ class ApplySavedDraftHandler:
             self._backup, self._journal, check_candidate=check_candidate,
             check_before_baseline=self._check_before_baseline,
             check_before_publication=check_publication, verify=lambda: check_publication() is None,
-            next_session_sequence=self._journal.next_sequence,
+            next_session_sequence=self._journal.next_sequence, expected_sequence=preview._sequence,
         )

@@ -79,9 +79,16 @@ def _read_process(record: dict | None) -> ProcessChange | None:
 def _validate_publications(journal: DraftJournal, plan: _Plan) -> None:
     """Сначала сверить подтверждения с планом и копией, не меняя журнал."""
     history = PublicationHistory()
-    for change, event in zip(plan.changes, journal.events[1::2]):
-        if event.failure is not None:
-            break
+    forward_index = 0
+    for event in journal.events[1::2]:
+        if event.stage is not DraftStage.FILE or event.failure is not None:
+            continue
+        if event.direction is StageDirection.COMPENSATE:
+            # Дозапись допускается только для нумерованной правки существующих частей.
+            change = replace(plan.changes[event.part_index], content=plan.files[event.part_index].before)
+        else:
+            change = plan.changes[forward_index]
+            forward_index += 1
         published = event.publication
         if not history.accept(event.source, event.part_index, published.parent_identity, published.version):
             raise ValueError("Версии опубликованных файлов противоречат друг другу.")
@@ -98,7 +105,7 @@ def _validate_publications(journal: DraftJournal, plan: _Plan) -> None:
 
 def _resume(
     stored: StoredDraftSession, storage: DraftBackupStorage,
-    journals: DraftJournalStorage, operation_id: str, revision: str,
+    journals: DraftJournalStorage, operation_id: str, revision: str, *, recover_files: bool = False,
 ) -> tuple[DraftJournal, _Plan]:
     content = journals.read_pending(operation_id, revision)
     if type(content) is not bytes or metadata_revision(content) != revision:
@@ -154,8 +161,12 @@ def _resume(
     journal = DraftJournal(
         journals, stored.session.draft_id, plan.backup, process_record,
         file_plan=tuple(file_plan), diff_parts=diff_parts, sequence=sequence,
+        receipt_required="receipt_required" in document,
     )
-    journal.resume_forward(content, document["events"], intents)
+    journal.resume_forward(
+        content, document["events"], intents, recover_files=recover_files,
+        pending_check=recover_files and document.get("pending_check") is True,
+    )
     _validate_publications(journal, plan)
     return journal, plan
 
@@ -165,10 +176,14 @@ def _compensate_draft(
     storage: DraftBackupStorage, check_revision: Callable[[], FileStepFailure | None],
     native: DraftNativePort | None, process: DraftProcessPort | None, process_change: ProcessChange | None,
     *, verify_restored: Callable[[], bool] | None, saved_plan: _Plan | None = None,
+    check_dependencies: Callable[[], bool] | None = None,
 ) -> DraftJournalStatus:
     """Общий путь для текущего исполнителя и подтверждённого сохранённого префикса."""
-    forward = journal.events[1::2]
+    forward = [event for event in journal.events[1::2] if event.direction is StageDirection.APPLY]
     completed = [event for event in forward if event.failure is None]
+    returning = [event for event in journal.events if event.direction is StageDirection.COMPENSATE]
+    returned = returning[1::2]
+    restored = {event.part_index: event.publication for event in returned if event.stage is DraftStage.FILE}
     expected = {source: stored.session.baseline.fingerprint(source) for source in BaselineSource}
     publications = {}
     observed = [] if process_change is None else [process_change.before]
@@ -193,8 +208,15 @@ def _compensate_draft(
     def check_sources() -> FileStepFailure | None:
         return _check_sources(files, expected, publications, backup)
 
+    def check_live_sources() -> FileStepFailure | None:
+        # Длительное чтение геобаз должно предшествовать проверке соседних
+        # частей, пока версии журнала и копии закреплены.
+        if check_dependencies is not None and check_dependencies() is not True:
+            return FileStepFailure.CONFLICT
+        return check_sources()
+
     def check_before_write() -> FileStepFailure | None:
-        return _check_pinned_state(storage, backup, journal, check_sources, check_process, check_revision)
+        return _check_pinned_state(storage, backup, journal, check_live_sources, check_process, check_revision)
 
     def check_prepared() -> FileStepFailure | None:
         return check_evidence() or check_sources() or check_process() or check_revision()
@@ -213,6 +235,9 @@ def _compensate_draft(
                 item, change = plan.files[index], plan.changes[index]
                 target = item.target
                 published = event.publication
+                if event.part_index in restored:
+                    publications[target] = restored[event.part_index]
+                    continue
                 if check_file_target(files, target, item.before) is not None:
                     return _Outcome(FileStepFailure.READ_FAILED)
                 if (item.before is not None and item.content is not None
@@ -267,15 +292,26 @@ def _compensate_draft(
             reverse.insert(len(reverse) if process_change.before.state.running else 0, process_step)
         return _Outcome(check_state())
 
-    checked = _run_step(journal, _Step(DraftStage.VERIFY, prepare), StageDirection.COMPENSATE)
-    if checked is None or journal.failed or checked.failure is not None or not reverse:
+    if returned:
+        try:
+            checked = prepare()
+        except Exception:
+            return DraftJournalStatus.RECOVERY_REQUIRED
+    else:
+        checked = _run_step(journal, _Step(DraftStage.VERIFY, prepare), StageDirection.COMPENSATE)
+    if checked is None or journal.failed or checked.failure is not None or not (reverse or restored):
         return DraftJournalStatus.RECOVERY_REQUIRED
-    if verify_restored is not None:
+    # Не повторять уже подтверждённые шаги проверки. После перезапуска
+    # дополнительно проверить фактический результат перед терминальной записью.
+    final_started = any(event.stage is DraftStage.VERIFY for event in returning[2:])
+    route_checked = any(event.stage is DraftStage.VERIFY_RESTORED_ROUTE for event in returned)
+    if verify_restored is not None and not (route_checked or final_started):
         def verify_route() -> _Outcome:
             return _Outcome(None if verify_restored() is True else FileStepFailure.CONFLICT)
 
         reverse.append(_Step(DraftStage.VERIFY_RESTORED_ROUTE, verify_route))
-    reverse.append(_Step(DraftStage.VERIFY, lambda: _Outcome(check_state())))
+    if not any(event.stage is DraftStage.VERIFY for event in returned[1:]):
+        reverse.append(_Step(DraftStage.VERIFY, lambda: _Outcome(check_state())))
     for step in reverse:
         check = None if step.stage is DraftStage.VERIFY else check_state
         outcome = _run_step(journal, step, StageDirection.COMPENSATE, check=check)
@@ -283,6 +319,8 @@ def _compensate_draft(
             return DraftJournalStatus.RECOVERY_REQUIRED
     # Во время закрепления результата последней проверки состояние могло измениться.
     try:
+        if (route_checked or final_started) and verify_restored is not None and verify_restored() is not True:
+            return DraftJournalStatus.RECOVERY_REQUIRED
         if any(event.cleanup_failed for event in forward) or check_state() is not None:
             return DraftJournalStatus.RECOVERY_REQUIRED
     except Exception:

@@ -21,6 +21,31 @@ JOURNAL_PENDING = ErrorDetail(
 )
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class PendingJournal:
+    """Одна попытка после непрерывной истории. Ревизии получены от писателя."""
+
+    operation_id: str
+    content: bytes
+    draft_revision: str | None
+    journal_revision: str | None
+
+
+class DraftJournalBusy(Exception):
+    """Каталог журнала занят другой операцией, чтение можно повторить позднее."""
+
+
+class DraftJournalReader(Protocol):
+    def inspect_pending(self) -> PendingJournal | None:
+        """Прочитать единственную незавершённую попытку без записи и синхронизации.
+
+        При занятой блокировке вызвать DraftJournalBusy, при непроверяемой
+        истории другое исключение. Отсутствие свидетельства
+        писателя не разрешает использовать ревизии из самого журнала.
+        """
+        ...
+
+
 class DraftJournalStorage(Protocol):
     """Приватное хранилище журнала с проверкой предыдущей версии."""
 
@@ -45,7 +70,7 @@ class DraftJournalStorage(Protocol):
         ...
 
 
-class DraftApplyJournalStorage(DraftJournalStorage, Protocol):
+class DraftApplyJournalStorage(DraftJournalStorage, DraftJournalReader, Protocol):
     """Журнал, по которому можно отказать новой попытке при незавершённой предыдущей."""
 
     def is_clear(self) -> bool: ...
@@ -184,7 +209,7 @@ class DraftJournal:
     def __init__(
         self, storage: DraftJournalStorage, draft_id: str, backup: VerifiedDraftBackup,
         process: dict[str, object] | None, *, file_plan: tuple[DraftFilePlanStep, ...],
-        diff_parts: tuple[int, ...] | None, sequence: int | None,
+        diff_parts: tuple[int, ...] | None, sequence: int | None, receipt_required: bool = True,
     ) -> None:
         self._storage = storage
         # ID проверенной копии однозначно определяет одну попытку применения.
@@ -201,28 +226,40 @@ class DraftJournal:
             "diff_parts": diff_parts,
             "sequence": sequence,
         }
+        if receipt_required:
+            self._header["receipt_required"] = True
         self._operation_id = backup.backup_id
         self._revision = None
         self.events: list[DraftStageEvent] = []
         self.confirmed_events = 0
         self.failed = False
+        self.pending_check = False
 
-    def _encode(self, status: DraftJournalStatus | None = None) -> bytes:
+    def _encode(self, status: DraftJournalStatus | None = None, *, pending_check: bool = False) -> bytes:
         return json.dumps({
             **self._header,
+            **({"pending_check": True} if pending_check else {}),
             "status": status or "in_progress",
             "events": [event._export() for event in self.events],
         }, ensure_ascii=True, separators=(",", ":")).encode("ascii")
 
     def resume_forward(
-        self, content: bytes, events: list[dict], intents: list[DraftStageEvent],
+        self, content: bytes, events: list[dict], intents: list[DraftStageEvent], *,
+        recover_files: bool = False, pending_check: bool = False,
     ) -> None:
-        """Принять только подтверждённые пары с начала плана до первого отказа.
+        """Принять подтверждённые пары с начала плана до первого отказа.
 
         Восстанавливаем намерения из ревизии, а из журнала берём только
         подтверждения. Сверка всего файла проверяет также схему, точные типы,
-        порядок, отсутствие лишних полей, незаконченных и обратных действий.
+        порядок и отсутствие лишних полей. Только отдельная сверка меню
+        может продолжить строго проверенную файловую компенсацию.
         """
+        reverse = []
+        if recover_files:
+            if self._header["sequence"] is None or "receipt_required" not in self._header:
+                raise ValueError("Нет подтверждения нумерованной файловой попытки.")
+            start = next((i for i, e in enumerate(events) if e["direction"] == StageDirection.COMPENSATE), len(events))
+            events, reverse = events[:start], events[start:]
         if self.events or self._revision is not None or not events or len(events) % 2:
             raise ValueError("Нет завершённого префикса применения.")
         for index, result in enumerate(events[1::2]):
@@ -244,10 +281,44 @@ class DraftJournal:
                 intent, phase="finished", failure=failure, cleanup_failed=cleanup,
                 publication=publication, process_revision=revision,
             )))
-        if self._encode() != content or self.events[1].failure is not None:
+        if pending_check and not reverse:
+            raise ValueError("Нет обратных шагов для итоговой проверки.")
+        if reverse:
+            self._resume_return(reverse, pending_check=pending_check)
+        status = DraftJournalStatus.COMPENSATED if pending_check else None
+        if self._encode(status, pending_check=pending_check) != content or self.events[1].failure is not None:
             raise ValueError("Журнал не подтверждает изменения этой попытки.")
         self._revision = metadata_revision(content)
+        self.pending_check = pending_check
         self.confirmed_events = len(self.events)
+
+    def _resume_return(self, events: list[dict], *, pending_check: bool) -> None:
+        """Сверить обратный префикс без повторной публикации возвращённых частей."""
+        direction = StageDirection.COMPENSATE
+        verify = DraftStageEvent(DraftStage.VERIFY, direction, None, None, "started")
+        steps = [verify]
+        for event in reversed(self.events[1::2]):
+            if event.stage is DraftStage.FILE and event.failure is None:
+                steps.append(DraftStageEvent(
+                    DraftStage.FILE, direction, event.source, event.part_index, "started",
+                    before_sha256=event.after_sha256, after_sha256=event.before_sha256,
+                ))
+        # Синхронная компенсация после отказа может не содержать проверки маршрута.
+        tail = events[2 * len(steps):]
+        if not tail or tail[0]["stage"] != DraftStage.VERIFY or self.events[-1].failure is None:
+            steps.append(replace(verify, stage=DraftStage.VERIFY_RESTORED_ROUTE))
+        steps.append(verify)
+        if len(events) > 2 * len(steps) or (pending_check and len(events) != 2 * len(steps)):
+            raise ValueError("Неверное число событий возврата.")
+        for index, record in enumerate(events):
+            intent = steps[index // 2]
+            if index % 2 == 0:
+                self.events.append(intent)
+            else:
+                publication = None
+                if intent.stage is DraftStage.FILE:
+                    publication = _publication(record["publication"], intent.after_sha256)
+                self.events.append(replace(intent, phase="finished", publication=publication))
 
     def while_pinned(self, check: Callable[[], FileStepFailure | None]) -> FileStepFailure | None:
         """Запретить запись журнала, если его версия изменилась во время сверки."""
@@ -272,11 +343,25 @@ class DraftJournal:
         self.failed = True
         return FileStepFailure.READ_FAILED
 
-    def persist(self, status: DraftJournalStatus | None = None) -> bool:
+    def record_late_failure(self) -> bool:
+        """Закрепить только отказ после заново подтверждённого итога возврата.
+
+        Даже при восстановлении доступа общий запрет записи остаётся в силе.
+        Обновление проверяет обе ревизии ещё раз при замене пары файлов.
+        """
+        if (self._revision != metadata_revision(self._encode(DraftJournalStatus.COMPENSATED))
+                or self.while_pinned(self.check_current) is not None):
+            return False
+        return self._save(DraftJournalStatus.RECOVERY_REQUIRED, pending_check=False)
+
+    def persist(self, status: DraftJournalStatus | None = None, *, pending_check: bool = False) -> bool:
         if self.failed:
             return False
+        return self._save(status, pending_check=pending_check)
+
+    def _save(self, status: DraftJournalStatus | None, *, pending_check: bool) -> bool:
         try:
-            content = self._encode(status)
+            content = self._encode(status, pending_check=pending_check)
             expected = metadata_revision(content)
             actual = self._storage.save(self._operation_id, content, self._revision)
         except Exception:
@@ -286,6 +371,7 @@ class DraftJournal:
             self.failed = True
             return False
         self._revision = expected
+        self.pending_check = pending_check
         self.confirmed_events = len(self.events)
         return True
 

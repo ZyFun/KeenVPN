@@ -286,7 +286,12 @@ def _run_step(
 ) -> _Outcome | None:
     event = DraftStageEvent(step.stage, direction, step.source, step.part_index, "started",
                             before_sha256=step.before_sha256, after_sha256=step.after_sha256)
-    if not journal.record(event):
+    # При продолжении оборванного обратного шага повторно проверяем
+    # фактическую версию у записи, но не дублируем сохранённое намерение.
+    if direction is StageDirection.COMPENSATE and len(journal.events) % 2:
+        if journal.events[-1] != event or journal.check_current() is not None:
+            return None
+    elif not journal.record(event):
         return None
     try:
         failure = None if check is None else check()

@@ -31,6 +31,7 @@ BOUND_SCENARIOS: Mapping[str, str] = {
     "draft.diff": "compare_saved_draft",
     "draft.check": "check_saved_draft",
     "draft.apply": "apply_saved_draft",
+    "wizard.resume": "inspect_draft_recovery",
     "draft.save_and_exit": "inspect_menu_exit",
     "draft.discard": "discard_draft",
 }

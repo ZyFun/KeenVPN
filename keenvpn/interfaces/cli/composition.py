@@ -33,12 +33,13 @@ from keenvpn.adapters.router_sources import (
 from keenvpn.adapters.router_manager_files import connect_router_draft_apply, connect_router_manager_files
 from keenvpn.adapters.storage_placement_files import StoragePlacementFiles
 from keenvpn.application.contract import ErrorDetail, OperationIdFactory, new_operation_id
+from keenvpn.application.draft_recovery import InspectDraftRecoveryHandler
 from keenvpn.application.keenetic_state import InspectKeeneticStateHandler
 from keenvpn.application.proxy_config import InspectProxyConfigHandler
 from keenvpn.application.saved_draft_apply import ApplySavedDraftHandler
 from keenvpn.interfaces.cli.bindings import MenuSources, SectionActions
 from keenvpn.interfaces.cli.menu import Menu, MenuError, UnavailableReason
-from keenvpn.interfaces.cli.sections import connections, devices, draft, failsafe, routing, settings, status
+from keenvpn.interfaces.cli.sections import connections, devices, draft, failsafe, recovery, routing, settings, status
 from keenvpn.interfaces.cli.terminal import Action, ExitCheck, Header
 from keenvpn.interfaces.cli.tree import BOUND_SCENARIOS, ActionStates, build_main_menu, build_setup_menu
 
@@ -66,7 +67,8 @@ def router_sources(*, apply_draft: bool = False) -> MenuSources:
     При отказе оба хранилища остаются неподключёнными с безопасной причиной.
     Остальные источники читаются при выполнении сценария. Членство в наборах
     геобаз не подключается. При сборке записей, создания каталогов и импорта
-    нет. Проверочный процесс запускается при проверке кандидата из 7 → 2 или 7 → 3.
+    нет. Проверочный процесс запускается при проверке кандидата из 7 → 2 или 7 → 3
+    либо исходных файлов перед возвратом из 2 → 5.
     """
     placement = StoragePlacementFiles()
     stores = connect_router_manager_files(placement)
@@ -84,6 +86,9 @@ def router_sources(*, apply_draft: bool = False) -> MenuSources:
         xkeen_init=XKeenInitFile(), xkeen_lists=XKeenListFiles(), geodata=GeoDatabaseFiles(),
         process=XrayProcessObserver(),
         drafts=stores.drafts, metadata=stores.metadata, storage_error=stores.error,
+        draft_inspection=None if stores.drafts is None else InspectDraftRecoveryHandler(
+            stores.drafts.lock_for_inspection, stores.drafts,
+        ),
         fingerprints=SourceFingerprints(), candidate_assets=GeoCandidateFiles(), installed_xray=tester,
     )
     if not apply_draft or stores.error is not None:
@@ -144,6 +149,14 @@ def assemble_main_menu(
 ) -> MenuAssembly:
     """Собрать главное меню `vpn-menu` с шапкой сводки состояния и проверкой выхода для переданных источников."""
     states, actions, header, exit_check = _bindings(default_sources() if sources is None else sources, operation_ids)
+    if sources is not None:
+        handler = sources.draft_apply.recovery if sources.draft_apply is not None else sources.draft_inspection
+        if handler is not None:
+            states["wizard.resume"] = None
+            actions["wizard.resume"] = lambda: recovery.show(handler)
+            header = recovery.with_notice(header, handler)
+        elif sources.storage_error is not None:
+            states["wizard.resume"] = UnavailableReason.STORAGE_NOT_CONFIRMED
     return MenuAssembly(build_main_menu(states), MappingProxyType(actions), header, exit_check)
 
 
@@ -154,4 +167,5 @@ def assemble_setup_menu(
     states, actions, _header, exit_check = _bindings(
         default_sources() if sources is None else sources, operation_ids,
     )
+    states.pop("wizard.resume")
     return MenuAssembly(build_setup_menu(states), MappingProxyType(actions), exit_check=exit_check)

@@ -18,7 +18,7 @@ from keenvpn.interfaces.cli.search import parse_query
 from keenvpn.interfaces.cli.report_layout import report_layout
 from keenvpn.interfaces.cli.terminal import (
     CONFIRMATION_HINT, EMPTY_LIST, EXIT_OK, INPUT_ENDED, INPUT_HINT, LINE_TOO_LONG, MAX_INPUT_LENGTH,
-    QUERY_HINT, Action, ExitCheck, Header, TextInput, TextOutput, parse_choice,
+    QUERY_HINT, Action, ExitCheck, Header, HeaderWithNotice, TextInput, TextOutput, parse_choice,
     render_exit_question,
 )
 
@@ -520,7 +520,7 @@ class InteractiveMenu:
         if self.header is None or self.navigator.depth or self._report or self._question:
             return []
         if self._header_lines is None:
-            self._header_lines = list(self.header())
+            self._header_lines = self.header()
         lines = self._header_lines
         if not lines:
             return []
@@ -756,6 +756,13 @@ class InteractiveMenu:
         if len(header) + len(suffix) + 2 > height:
             # В низком окне оставляем место выбору и сообщениям об отказе.
             header = [rule("┌", "┐"), *banner[:1]] if roomy else banner[:1]
+            if summary and isinstance(self._header_lines, HeaderWithNotice):
+                notice = _cells([self._header_lines.compact], width, "warning")[0]
+                row = panel([_draw(notice, palette, width)])
+                if len(header) + len(suffix) + 1 < height:
+                    header.extend(row)
+                else:
+                    header[-1:] = row
             if len(header) + len(suffix) >= height:
                 header = header[:max(0, height-2)]
                 suffix = suffix[:max(0, height-len(header)-1)]

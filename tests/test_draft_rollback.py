@@ -8,7 +8,7 @@ from pathlib import Path
 import stat
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from keenvpn.adapters.draft_backup_files import DraftBackupFiles
@@ -689,6 +689,37 @@ class DraftRollbackTests(DraftJournalFixture, unittest.TestCase):
         self.assertEqual(self.second.read_bytes(), ORIGINAL)
         self.assertEqual(self.rollback(expected_journal_revision=metadata_revision(self.log.read_bytes())).code,
                          "draft_apply_recovery_required")
+
+    def test_restart_refusal_after_restoring_files_cannot_confirm_or_repeat_return(self):
+        self.save(self.mixed_candidate)
+        before = self.process.read()
+        self.interrupt("process", mixed=True)
+        loaded = self.process.read()
+        self.assertEqual(loaded.state, ProcessState(True, True))
+        self.assertNotEqual(loaded.revision, before.revision)
+        attempts = []
+        probe = Mock(return_value=False)
+
+        def refuse(change, check):
+            self.assert_intent("process")
+            self.assertIsNone(check())
+            attempts.append((change, self.first.read_bytes(), self.second.read_bytes(),
+                             self.resources[RciResource.HOTSPOT_SETTINGS]["mode"]))
+            return FileStepFailure.WRITE_FAILED
+
+        with patch.object(self.process, "change", refuse):
+            result = self.rollback(verify_restored=probe)
+            self.assert_status(result, "recovery_required")
+            self.assertEqual(self.rollback(expected_journal_revision=metadata_revision(self.log.read_bytes())).code,
+                             "draft_apply_recovery_required")
+        self.assertEqual(attempts, [(ProcessChange(loaded, before.state, reload=True), ORIGINAL, ORIGINAL, "original")])
+        probe.assert_not_called()
+        self.assertEqual(self.process.read(), loaded)
+        self.assertEqual(self.drafts.read_draft().revision, self.revision)
+        self.assertEqual(result.events[-1].stage, "process")
+        self.assertEqual(result.events[-1].direction, "compensate")
+        self.assertIs(result.events[-1].failure, FileStepFailure.WRITE_FAILED)
+        self.assertFalse(self.journal.is_clear())
 
     def test_stale_confirmation_and_invalid_input_never_start_rollback(self):
         self.save(self.file_candidate)

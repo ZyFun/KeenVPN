@@ -102,6 +102,43 @@ class DraftWatchdogTests(DraftJournalFixture, unittest.TestCase):
         self.assertEqual(self.first.read_bytes(), CANDIDATE)
         self.assertFalse(self.journal.is_clear())
 
+    def test_watchdog_exit_after_reverse_write_does_not_allow_replay(self):
+        save = self.journal.save
+        owner = os.getpid()
+        states = []
+
+        def disconnect(_request):
+            inspection = InspectDraftRecoveryHandler(self.drafts.lock_for_apply, self.journal)
+            states.append(inspection.inspect().state)
+            return None
+
+        def stop(operation, content, revision):
+            digest = save(operation, content, revision)
+            events = json.loads(content)["events"]
+            if events and os.getpid() != owner:
+                last = events[-1]
+                if (last["direction"], last["stage"], last["phase"]) == ("compensate", "file", "finished"):
+                    os._exit(22)
+            return digest
+
+        with patch.object(self.journal, "save", stop):
+            self.assertIs(self.guarded(watchdog=PosixDraftWatchdog(), confirm_access=disconnect), JOURNAL_PENDING)
+        self.assertEqual(states, [RecoveryState.BUSY])
+        log = self.read_journal()
+        self.assertIsNone(log["sequence"])
+        self.assertEqual(log["status"], "in_progress")
+        last = log["events"][-1]
+        self.assertEqual((last["direction"], last["stage"], last["phase"]), ("compensate", "file", "finished"))
+        self.assertEqual(self.first.read_bytes(), ORIGINAL)
+        inode = self.first.stat().st_ino
+        self.assertEqual(last["publication"]["version"][1], inode)
+        inspection = InspectDraftRecoveryHandler(self.drafts.lock_for_apply, self.journal)
+        self.assertIs(inspection.prepare().state, RecoveryState.UNNUMBERED)
+        self.assertIs(self.guarded(), JOURNAL_PENDING)
+        self.assertEqual(self.drafts.read_draft().revision, self.revision)
+        self.assertEqual(self.first.stat().st_ino, inode)
+        self.assertEqual(self.read_journal(), log)
+
     def test_uncertain_worker_failure_leaves_intent_and_blocks_unverified_retry(self):
         def stop():
             os._exit(22)
@@ -595,6 +632,42 @@ class DraftWatchdogTests(DraftJournalFixture, unittest.TestCase):
 
 
 class MixedWatchdogTests(DraftJournalFixture, unittest.TestCase):
+    def test_definite_restart_refusal_compensates_only_files_and_native(self):
+        self.save(self.mixed_candidate)
+        before = self.process.read()
+        observed = []
+
+        def refuse(change, check):
+            self.assert_intent("process")
+            self.assertIsNone(check())
+            observed.append((change, self.first.read_bytes(), self.resources[RciResource.HOTSPOT_SETTINGS]["mode"]))
+            return FileStepFailure.WRITE_FAILED
+
+        def restored():
+            return (self.process.read() == before and self.first.read_bytes() == self.second.read_bytes() == ORIGINAL
+                    and self.resources[RciResource.HOTSPOT_SETTINGS]["mode"] == "original")
+
+        prompts = []
+        with patch.object(self.process, "change", refuse):
+            result = run_guarded_draft_apply(
+                _ControlledWatchdog(), ConfirmedDraftApply(DRAFT_ID, self.revision, 9, self.target),
+                self.drafts, self.files, self.storage, self.journal, native=self.native, process=self.process,
+                check_candidate=lambda _: None, verify=lambda: True, verify_restored=restored, confirm_access=prompts.append,
+            )
+        self.assertEqual(prompts, [])
+        self.assertIs(result, DraftJournalStatus.COMPENSATED)
+        self.assertTrue(self.target.reload)
+        self.assertEqual(observed, [(self.target, CANDIDATE, "next")])
+        self.assertTrue(restored())
+        self.assertEqual(self.process.read().state, ProcessState(True, False))
+        log = self.read_journal()
+        self.assertEqual(log["status"], "compensated")
+        self.assertEqual([(e["stage"], e["failure"]) for e in log["events"][1::2] if e["stage"] == "process"],
+                         [("process", "write_failed")])
+        self.assertEqual([e["stage"] for e in log["events"][1::2] if e["direction"] == "compensate"],
+                         ["verify", "native", "file", "file", "verify_restored_route", "verify"])
+        self.assertFalse(self.journal.is_clear())
+
     def test_numbered_menu_history_never_accepts_access_confirmation(self):
         class Interrupted(BaseException):
             pass

@@ -334,9 +334,12 @@ class DraftJournal:
 
     def check_current(self) -> FileStepFailure | None:
         """Не продолжать запись после подмены журнала или потери истории."""
+        return self._check_revision(self._revision)
+
+    def _check_revision(self, revision: str) -> FileStepFailure | None:
         try:
-            content = self._storage.read_pending(self._operation_id, self._revision)
-            if type(content) is bytes and metadata_revision(content) == self._revision:
+            content = self._storage.read_pending(self._operation_id, revision)
+            if type(content) is bytes and metadata_revision(content) == revision:
                 return None
         except Exception:
             pass
@@ -349,9 +352,14 @@ class DraftJournal:
         Даже при восстановлении доступа общий запрет записи остаётся в силе.
         Обновление проверяет обе ревизии ещё раз при замене пары файлов.
         """
-        if (self._revision != metadata_revision(self._encode(DraftJournalStatus.COMPENSATED))
-                or self.while_pinned(self.check_current) is not None):
+        if self._revision != metadata_revision(self._encode(DraftJournalStatus.COMPENSATED)):
             return False
+        return self._record_failure_after(self._revision)
+
+    def _record_failure_after(self, revision: str) -> bool:
+        if self.while_pinned(lambda: self._check_revision(revision)) is not None:
+            return False
+        self._revision = revision
         return self._save(DraftJournalStatus.RECOVERY_REQUIRED, pending_check=False)
 
     def persist(self, status: DraftJournalStatus | None = None, *, pending_check: bool = False) -> bool:
@@ -360,15 +368,21 @@ class DraftJournal:
         return self._save(status, pending_check=pending_check)
 
     def _save(self, status: DraftJournalStatus | None, *, pending_check: bool) -> bool:
+        expected = None
         try:
             content = self._encode(status, pending_check=pending_check)
             expected = metadata_revision(content)
             actual = self._storage.save(self._operation_id, content, self._revision)
         except Exception:
-            self.failed = True
-            return False
+            actual = None
         if type(actual) is not str or actual != expected:
             self.failed = True
+            # После последней замены мог отказать fsync каталога. Видимый
+            # итог уже открыл бы следующую номерную попытку. Закрепить отказ
+            # можно только поверх точного итога, подготовленного этим писателем.
+            if (expected is not None and self._header["sequence"] is not None and not pending_check
+                    and status in (DraftJournalStatus.APPLIED, DraftJournalStatus.COMPENSATED)):
+                self._record_failure_after(expected)
             return False
         self._revision = expected
         self.pending_check = pending_check

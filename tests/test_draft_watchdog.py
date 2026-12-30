@@ -18,6 +18,7 @@ from keenvpn.application.draft_file_apply import FileStepFailure, FileStepResult
 from keenvpn.application.draft_journal import JOURNAL_PENDING, DraftJournalStatus
 from keenvpn.application.draft_journal_apply import run_guarded_draft_apply
 from keenvpn.application.draft_journal_steps import ProcessChange, ProcessState
+from keenvpn.application.draft_recovery import InspectDraftRecoveryHandler, RecoveryState
 from keenvpn.application.draft_rollback import rollback_draft
 from keenvpn.application.draft_watchdog import (
     WATCHDOG_UNAVAILABLE, ConfirmAccess, ConfirmedDraftApply, DraftAccessWindow,
@@ -71,6 +72,35 @@ class DraftWatchdogTests(DraftJournalFixture, unittest.TestCase):
         self.assertEqual(document["status"], "applied")
         self.assertEqual(self.first.read_bytes(), CANDIDATE)
         self.assertIsNone(self.drafts.read_draft())
+
+    def test_menu_distinguishes_live_watchdog_from_completed_unnumbered_attempt(self):
+        inspection = InspectDraftRecoveryHandler(self.drafts.lock_for_apply, self.journal)
+        states = []
+
+        def confirm(request):
+            states.append(inspection.inspect().state)
+            return ConfirmAccess(request.operation_id)
+
+        self.assertIs(self.guarded(watchdog=PosixDraftWatchdog(), confirm_access=confirm), DraftJournalStatus.APPLIED)
+        self.assertEqual(states, [RecoveryState.BUSY])
+        self.assertIs(inspection.inspect().state, RecoveryState.TERMINAL)
+        self.assertFalse(self.journal.is_clear())
+
+    def test_orphaned_watchdog_with_confirmed_step_is_not_a_menu_attempt(self):
+        save = self.journal.save
+
+        def stop(operation, content, revision):
+            result = save(operation, content, revision)
+            if len(json.loads(content)["events"]) == 2:
+                os._exit(22)
+            return result
+
+        with patch.object(self.journal, "save", side_effect=stop):
+            self.assertIs(self.guarded(watchdog=PosixDraftWatchdog()), JOURNAL_PENDING)
+        inspection = InspectDraftRecoveryHandler(self.drafts.lock_for_apply, self.journal)
+        self.assertIs(inspection.prepare().state, RecoveryState.UNNUMBERED)
+        self.assertEqual(self.first.read_bytes(), CANDIDATE)
+        self.assertFalse(self.journal.is_clear())
 
     def test_uncertain_worker_failure_leaves_intent_and_blocks_unverified_retry(self):
         def stop():

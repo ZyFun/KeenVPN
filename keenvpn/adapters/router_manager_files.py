@@ -6,7 +6,8 @@
 не переключает уже подключённое хранилище. Файлы и каталоги не создаются.
 """
 
-from contextlib import AbstractContextManager
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 import os
 
@@ -19,6 +20,7 @@ from keenvpn.adapters.manager_metadata_files import ManagerMetadataFiles
 from keenvpn.adapters.private_files import PROTECTED_DIRECTORIES, StoreFailure
 from keenvpn.adapters.xray_configs import XRAY_CONFIG_DIRECTORY
 from keenvpn.application.contract import ErrorCategory, ErrorDetail
+from keenvpn.application.draft_journal import PendingJournal
 from keenvpn.application.manager_metadata import read_storage_placement
 from keenvpn.application.ports import LockedDraftSession, StoragePlacementSource, StoreReason
 from keenvpn.domain.manager_metadata import RoleLocation, ValueState, valid_storage_path
@@ -93,6 +95,31 @@ class _PlacedReadOnly:
 
 class RouterDraftSessionFiles(_PlacedReadOnly, DraftSessionFiles):
     """Чтение сессии с проверкой DATA; изменяющие методы порта дают read_only."""
+
+    @contextmanager
+    def lock_for_inspection(self) -> Iterator["RouterDraftSessionFiles | None"]:
+        """Та же блокировка без выдачи возможности закрыть сессию."""
+        with self._locked_directory() as directory:
+            if directory is not None:
+                self._check_identity(directory)
+            yield self if directory is not None else None
+            if directory is not None:
+                self._check_identity(directory)
+
+    def inspect_pending(self) -> PendingJournal | None:
+        """Проверить журнал по соседству с сессией, в том числе на DATA без записи."""
+        if (reason := self._guard.check()) is not None:
+            self._raise(StoreFailure.UNAVAILABLE, reason)
+        data, _ = self._location()
+        with self._walk(data) as parent:
+            info = os.fstat(parent)
+            journal = DraftJournalFiles(
+                f"{data}/{APPLY_JOURNAL_DIRECTORY}", parent_identity=(info.st_dev, info.st_ino),
+            )
+            record = journal.inspect_pending()
+        if (reason := self._guard.check()) is not None:
+            self._raise(StoreFailure.UNAVAILABLE, reason)
+        return record
 
     def lock_for_apply(self) -> AbstractContextManager[LockedDraftSession | None]:
         """Отклонить попытку начать применение через хранилище только для чтения."""

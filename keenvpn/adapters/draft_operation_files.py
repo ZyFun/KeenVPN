@@ -111,7 +111,7 @@ class ApplyPrivateFile(PrivateFileStore[_StoredApplyFile]):
                     return {}
                 return {
                     name: _version(os.stat(name, dir_fd=directory, follow_symlinks=False))
-                    for name in os.listdir(directory) if name.startswith("journal-") and name != self.file_name
+                    for name in os.listdir(directory) if name.startswith(("journal-", "receipt-")) and name != self.file_name
                 }
 
             self._check_identity(directory)

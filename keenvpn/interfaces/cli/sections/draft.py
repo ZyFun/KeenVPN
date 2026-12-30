@@ -25,6 +25,7 @@ from keenvpn.interfaces.cli.presentation import (
 from keenvpn.interfaces.cli.terminal import ExitCheck
 
 ACTION_CAPTIONS = {
+    "wizard.resume": "Сверить журнал и проверить возможность адресного возврата.",
     "draft.diff": "Сравнение сохранённого черновика с исходной ревизией. Значения замаскированы.",
     "draft.check": "Проверка сохранённого черновика. Запуск Xray зависит от кандидата и условий проверки.",
     "draft.apply": "Проверка ревизии и Xray, просмотр изменений и подтверждение записи.",

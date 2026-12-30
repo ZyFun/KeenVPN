@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from keenvpn.application.contract import ErrorDetail
+from keenvpn.application.draft_recovery import InspectDraftRecoveryHandler
 from keenvpn.application.ports import (
     DraftSessionStore, GeoDatabaseSource, GeoDataSource, KeeneticHotspotRuntimeSource, KeeneticHotspotSettingsSource,
     KeeneticPolicySource, KeeneticRegistrationSource, ManagerMetadataStore, XKeenInitSource, XKeenListSource,
@@ -57,6 +58,8 @@ class MenuSources:
     """Доверенные свидетельства категорий; отсутствие не подменяется именем или SHA."""
     installed_xray: InstalledXrayPort | None = None
     """Изолированный исполнитель; его отсутствие не блокирует статический отчёт."""
+    draft_inspection: InspectDraftRecoveryHandler | None = None
+    """Только чтение журнала, без полномочий на возврат."""
     draft_apply: ApplySavedDraftHandler | None = None
     """Готовый прикладной сценарий применения с явно разрешённой записью."""
     draft_apply_unavailable: UnavailableReason = UnavailableReason.DRAFT_APPLY_NOT_CONNECTED

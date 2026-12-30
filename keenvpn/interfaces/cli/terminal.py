@@ -31,6 +31,15 @@ Header = Callable[[], list[str]]
 ExitCheck = Callable[[], ExitNotice]
 """Проверка выхода из корня и конца ввода: возвращает строки и признак вопроса, ничего не печатает сама."""
 
+
+class HeaderWithNotice(list[str]):
+    """Строки шапки и приоритетное сообщение для сокращённой компоновки."""
+
+    def __init__(self, lines: Sequence[str], compact: str) -> None:
+        super().__init__(lines)
+        self.compact = compact
+
+
 UNAVAILABLE_MARK = "[недоступно]"
 """Пометка пункта, который показан, но не выполняется."""
 PROMPT = "> "

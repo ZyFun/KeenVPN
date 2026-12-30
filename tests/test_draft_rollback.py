@@ -532,14 +532,36 @@ class DraftRollbackTests(DraftJournalFixture, unittest.TestCase):
         self.assertEqual(metadata_revision(self.log.read_bytes()), self.confirmed)
         self.assertEqual(self.first.read_bytes(), CANDIDATE)
 
+    def _write_history(self, document):
+        """Пропустить каноническую фикстуру через проверку ревизий до разбора структуры."""
+        content = _encode(document)
+        digest = metadata_revision(content)
+        self.log.write_bytes(content)
+        receipt = self.journals / ("receipt-" + self.operation)
+        self.assertTrue(receipt.is_file())
+        receipt.write_text(document["draft_revision"] + " " + digest, encoding="ascii")
+        self.assertEqual(self.journal.read_pending(self.operation, digest), content)
+        return content
+
+    def test_inconsistent_receipt_blocks_manual_rollback_before_backup(self):
+        self.save(self.file_candidate)
+        self.interrupt("file")
+        receipt = self.journals / ("receipt-" + self.operation)
+        receipt.write_text(self.revision + " " + "0" * 64, encoding="ascii")
+        with patch.object(self.storage, "read_confirmed", wraps=self.storage.read_confirmed) as read:
+            self.assertEqual(self.rollback().code, "draft_apply_recovery_required")
+        read.assert_not_called()
+        self.assertEqual(metadata_revision(self.log.read_bytes()), self.confirmed)
+        self.assertEqual(self.first.read_bytes(), CANDIDATE)
+
     def test_pending_intent_and_unconfirmed_result_are_never_guessed(self):
         self.save(self.file_candidate)
         self.interrupt("file", phase="started", count=2)
         self.assertEqual(self.rollback().code, "draft_apply_recovery_required")
         document = self.read_journal()
         document["events"].append(dict(document["events"][-1], phase="finished", failure="unconfirmed"))
-        self.log.write_bytes(_encode(document))
-        self.assertEqual(self.rollback(expected_journal_revision=metadata_revision(self.log.read_bytes())).code,
+        content = self._write_history(document)
+        self.assertEqual(self.rollback(expected_journal_revision=metadata_revision(content)).code,
                          "draft_apply_recovery_required")
         self.assertEqual(self.first.read_bytes(), CANDIDATE)
         self.assertEqual(self.second.read_bytes(), ORIGINAL)
@@ -570,8 +592,7 @@ class DraftRollbackTests(DraftJournalFixture, unittest.TestCase):
                     record["status"] = "applied"
                 else:
                     record["unknown"] = "private"
-                content = _encode(record)
-                self.log.write_bytes(content)
+                content = self._write_history(record)
                 result = self.rollback(expected_journal_revision=metadata_revision(content))
                 self.assertEqual(result.code, "draft_apply_recovery_required")
                 self.assertEqual(self.log.read_bytes(), content)
@@ -596,8 +617,7 @@ class DraftRollbackTests(DraftJournalFixture, unittest.TestCase):
                     first["version"][4] += 1
                 else:
                     first["metadata"][defect] += 1
-                content = _encode(document)
-                self.log.write_bytes(content)
+                content = self._write_history(document)
                 with patch.object(self.journal, "save", wraps=self.journal.save) as save:
                     result = self.rollback(expected_journal_revision=metadata_revision(content))
                 save.assert_not_called()
@@ -614,10 +634,14 @@ class DraftRollbackTests(DraftJournalFixture, unittest.TestCase):
         self.copy.write_bytes(_encode(copy))
         self.assertEqual(self.rollback().code, "draft_apply_recovery_required")
         record["backup_sha256"] = metadata_revision(self.copy.read_bytes())
-        content = _encode(record)
-        self.log.write_bytes(content)
+        content = self._write_history(record)
         for revision in (self.confirmed, metadata_revision(content)):
-            result = self.rollback(expected_journal_revision=revision)
+            with patch.object(self.storage, "read_confirmed", wraps=self.storage.read_confirmed) as read:
+                result = self.rollback(expected_journal_revision=revision)
+            if revision == self.confirmed:
+                read.assert_not_called()
+            else:
+                read.assert_called_once_with(self.operation, record["backup_sha256"])
             self.assertEqual(result.code, "draft_apply_recovery_required")
             self.assertNotIn("first.json", repr(result))
         self.assertEqual(self.first.read_bytes(), CANDIDATE)

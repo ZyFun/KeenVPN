@@ -186,6 +186,15 @@ class ApplyDraftMenuTests(unittest.TestCase):
         self.assertTrue(CreateDraftHandler(self.store, self.files).execute(CreateDraft()).succeeded)
         self.assertEqual(retained.read_bytes(), saved)
 
+    def _write_history(self, path, document):
+        """Изолировать проверку структуры от проверки пары журнала и ревизий."""
+        content = json.dumps(document).encode("ascii")
+        path.write_bytes(content)
+        if document.get("receipt_required"):
+            receipt = path.with_name("receipt-" + path.stem.removeprefix("journal-"))
+            self.assertTrue(receipt.is_file())
+            receipt.write_text(document["draft_revision"] + " " + hashlib.sha256(content).hexdigest(), encoding="ascii")
+
     def test_completed_diff_uses_apply_order_even_when_clock_moves_back(self):
         _, candidate = self._save_two_file_draft()
         intermediate = replace(self.original, xray_configs=XrayConfigSet(
@@ -207,7 +216,7 @@ class ApplyDraftMenuTests(unittest.TestCase):
         # Один порядковый номер не может описывать две успешные операции.
         document = json.loads(second.read_bytes())
         document["sequence"] = json.loads(first.read_bytes())["sequence"]
-        second.write_text(json.dumps(document), encoding="ascii")
+        self._write_history(second, document)
         self.assertFalse(self.journal.is_clear())
         self.assertIn("draft_apply_recovery_required", self.flow("7\n1\n"))
 
@@ -490,20 +499,26 @@ class ApplyDraftMenuTests(unittest.TestCase):
         path, = self.journals.glob("*.json")
         record = json.loads(path.read_bytes())
         record["events"] = [e for e in record["events"] if e["stage"] != "verify_restored_route"]
-        path.write_text(json.dumps(record), encoding="ascii")
+        self._write_history(path, record)
         self.assertFalse(self.journal.is_clear())
 
     def test_journal_tracks_only_simultaneously_published_inodes(self):
         self._interrupted_file_return(2)
         path, = self.journals.glob("*.json")
         content = path.read_bytes()
+        # Проверить и прежнюю историю v3 без независимых ревизий.
+        legacy = json.loads(content)
+        del legacy["receipt_required"]
+        content = json.dumps(legacy).encode("ascii")
+        receipt, = self.journals.glob("receipt-*")
+        receipt.unlink()
         # Публикации идут в порядке 0, 1, возврат 1, возврат 0.
         for target, source in ((1, 0), (3, 2), (2, 0)):
             with self.subTest(target=target, source=source):
                 document = json.loads(content)
                 versions = [e["publication"]["version"] for e in document["events"] if e["publication"]]
                 versions[target][1] = versions[source][1]
-                path.write_text(json.dumps(document), encoding="ascii")
+                self._write_history(path, document)
                 self.assertFalse(self.journal.is_clear())
                 self.assertIn("draft_apply_recovery_required", self.flow("7\n3\n2\n"))
                 self.assertEqual(list(self.journals.glob("*.json")), [path])
@@ -511,7 +526,7 @@ class ApplyDraftMenuTests(unittest.TestCase):
         document = json.loads(content)
         versions = [e["publication"]["version"] for e in document["events"] if e["publication"]]
         versions[3][1] = versions[1][1]
-        path.write_text(json.dumps(document), encoding="ascii")
+        self._write_history(path, document)
         self.assertTrue(self.journal.is_clear())
 
     def test_terminal_history_rejects_inconsistent_sizes_and_full_versions(self):
@@ -538,7 +553,7 @@ class ApplyDraftMenuTests(unittest.TestCase):
                     version[:] = second["publication"]["version"]
                 else:
                     version[4] = defect
-                path.write_text(json.dumps(document), encoding="ascii")
+                self._write_history(path, document)
                 self.assertFalse(self.journal.is_clear())
                 with self.assertRaises(Exception):
                     self.journal.next_sequence()
@@ -887,7 +902,7 @@ class ApplyDraftMenuTests(unittest.TestCase):
                     document["events"] = events[:-2]
                 else:
                     events[1]["publication"] = None
-                path.write_text(json.dumps(document), encoding="ascii")
+                self._write_history(path, document)
                 self.assertFalse(self.journal.is_clear())
 
     def test_applied_journal_refuses_missing_first_or_last_file_events(self):
@@ -917,7 +932,7 @@ class ApplyDraftMenuTests(unittest.TestCase):
                     event for event in document["events"]
                     if event["stage"] != "file" or event["part_index"] != missing
                 ]
-                path.write_text(json.dumps(document), encoding="ascii")
+                self._write_history(path, document)
                 self.assertFalse(self.journal.is_clear())
                 self.assertIn("draft_apply_recovery_required", self.flow("7\n3\n2\n"))
                 self.assertEqual(first_path.read_bytes(), candidate.xray_configs.parts[0].content)
@@ -931,7 +946,7 @@ class ApplyDraftMenuTests(unittest.TestCase):
         document = json.loads(path.read_bytes())
         document["schema_version"] = 1
         del document["file_plan"]
-        path.write_text(json.dumps(document), encoding="ascii")
+        self._write_history(path, document)
         self.assertFalse(self.journal.is_clear())
 
     def test_missing_sequence_blocks_following_attempts(self):
@@ -939,7 +954,7 @@ class ApplyDraftMenuTests(unittest.TestCase):
         path, = self.journals.glob("*.json")
         record = json.loads(path.read_bytes())
         record["sequence"] = 2
-        path.write_text(json.dumps(record), encoding="ascii")
+        self._write_history(path, record)
         self.assertFalse(self.journal.is_clear())
         self.assertIn("draft_apply_recovery_required", self.flow("7\n3\n"))
 
@@ -951,7 +966,7 @@ class ApplyDraftMenuTests(unittest.TestCase):
         document = json.loads(path.read_bytes())
         forward, reverse = [event for event in document["events"] if event["publication"] is not None]
         reverse["publication"] = forward["publication"]
-        path.write_text(json.dumps(document), encoding="ascii")
+        self._write_history(path, document)
         self.assertFalse(self.journal.is_clear())
         self.assertIn("draft_apply_recovery_required", self.flow("7\n3\n2\n"))
         self.assertEqual(self.target.read_bytes(), self.part.content)
@@ -969,7 +984,7 @@ class ApplyDraftMenuTests(unittest.TestCase):
             event for event in document["events"]
             if (event["direction"], event["stage"]) != ("compensate", "file")
         ]
-        path.write_text(json.dumps(document), encoding="ascii")
+        self._write_history(path, document)
         self.assertFalse(self.journal.is_clear())
 
     def test_terminal_journal_must_be_synced_before_reuse(self):

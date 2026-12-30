@@ -296,7 +296,8 @@ def _run_step(
         try:
             outcome = step.execute()
         except Exception:
-            read_only = step.stage in (DraftStage.VERIFY, DraftStage.VERIFY_BACKUP, DraftStage.VERIFY_RESTORED_ROUTE)
+            read_only = step.stage in (DraftStage.VERIFY, DraftStage.VERIFY_BACKUP, DraftStage.VERIFY_RESTORED_ROUTE,
+                                      DraftStage.CONFIRM_ACCESS)
             failure = FileStepFailure.READ_FAILED if read_only else FileStepFailure.UNCONFIRMED
             outcome = _Outcome(failure)
     else:

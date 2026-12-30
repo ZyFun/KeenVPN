@@ -271,7 +271,7 @@ INVALID_STORE_RESULT = ErrorDetail(
     "Хранилище черновика вернуло некорректный ответ: перечитайте его состояние.",
 )
 """Отказ: ответ хранилища не по контракту порта, в том числе ревизия, не совпавшая с записанными байтами."""
-_STORE_FAILED = ErrorDetail(
+DRAFT_STORE_FAILED = ErrorDetail(
     ErrorCategory.SOURCE_FAILED, "draft_store_failed",
     "Хранилище черновика отказало непредвиденно: перечитайте его состояние.",
 )
@@ -330,10 +330,10 @@ def store_error_detail(error: Exception, expected: ConflictState | None = None) 
     по нему запись конфликта. У чтения ожидаемого состояния нет.
     """
     if type(error) is not DraftSessionStoreError:
-        return _STORE_FAILED
+        return DRAFT_STORE_FAILED
     failure = getattr(error, "failure", None)
     if not any(failure is known for known in DraftStoreFailure):
-        return _STORE_FAILED
+        return DRAFT_STORE_FAILED
     category, message = _STORE_FAILURES[failure]
     conflicts = ()
     if failure is DraftStoreFailure.CONFLICT and expected is not None:

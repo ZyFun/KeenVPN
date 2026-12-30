@@ -122,6 +122,12 @@ _INIT_PRESENCE_CHANGE = ErrorDetail(
 )
 
 
+DRAFT_FILE_ERRORS = (
+    _INVALID_BACKUP, _DIRECTORY_CHANGE, _FILE_TOO_LARGE, _INVALID_FILE_NAME,
+    _EXCLUSIVE_RENAME_UNAVAILABLE, _INIT_PRESENCE_CHANGE,
+)
+
+
 def check_file_source(
     files: SourceFingerprintSource, expected: SourceFingerprint,
 ) -> FileStepFailure | None:

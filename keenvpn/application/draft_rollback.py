@@ -144,7 +144,12 @@ def _resume(
             raise ValueError("Попытка не соответствует файловому режиму.")
         indices = {name: index for index, name in enumerate(sorted(plan.original.sources[xray]))}
         diff_parts = tuple(indices[name] for name in names)
-    for stage in (DraftStage.VERIFY, DraftStage.VERIFY_BACKUP):
+    # Только ненумерованная попытка сторожа может завершаться подтверждённой
+    # парой проверки доступа. Закрытие сессии в план возврата не входит.
+    checks = (DraftStage.VERIFY, DraftStage.VERIFY_BACKUP)
+    if sequence is None:
+        checks += (DraftStage.CONFIRM_ACCESS,)
+    for stage in checks:
         intents.append(DraftStageEvent(stage, StageDirection.APPLY, None, None, "started"))
     journal = DraftJournal(
         journals, stored.session.draft_id, plan.backup, process_record,

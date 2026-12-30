@@ -179,6 +179,7 @@ LITERAL_PAIRS = sorted({
     ("unsupported", "draft_apply_check_required"),
     ("unsupported", "draft_apply_recovery_required"),
     ("unsupported", "draft_network_apply_blocked"),
+    ("unsupported", "draft_watchdog_unavailable"),
     ("unsupported", "draft_unknown_source_changes"),
     ("source_failed", "draft_assets_unavailable"),
     ("source_failed", "draft_catalogs_unavailable"),

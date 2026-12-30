@@ -71,6 +71,7 @@ class DraftStage(StrEnum):
     PROCESS = "process"
     VERIFY = "verify"
     VERIFY_BACKUP = "verify_backup"
+    CONFIRM_ACCESS = "confirm_access"
     VERIFY_RESTORED_ROUTE = "verify_restored_route"
     CLOSE_DRAFT = "close_draft"
 

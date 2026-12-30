@@ -3,7 +3,7 @@
 import base64
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 from typing import Protocol
@@ -163,6 +163,15 @@ _SOURCE_CHANGED = ErrorDetail(
 _UNVERIFIED = ErrorDetail(
     ErrorCategory.SOURCE_FAILED, "draft_backup_unverified",
     "Не удалось подтвердить целостность записанной резервной копии.",
+)
+
+
+_STORAGE_FAILED = ErrorDetail(
+    ErrorCategory.SOURCE_FAILED, "draft_backup_storage_failed",
+    "Не удалось сохранить и проверить резервную копию применения.",
+)
+DRAFT_BACKUP_ERRORS = (
+    _INVALID_CANDIDATE, _INVALID_PROCESS, _NO_CHANGES, _READ_FAILED, _SOURCE_CHANGED, _UNVERIFIED, _STORAGE_FAILED,
 )
 
 
@@ -347,10 +356,7 @@ def prepare_draft_backup(
     except Exception as error:
         reason = getattr(error, "reason", None) if type(error) is DraftBackupStorageError else None
         reason = reason if type(reason) is str and reason in {item.value for item in StoreReason} else None
-        return ErrorDetail(
-            ErrorCategory.SOURCE_FAILED, "draft_backup_storage_failed",
-            "Не удалось сохранить и проверить резервную копию применения.", reason=reason,
-        )
+        return replace(_STORAGE_FAILED, reason=reason)
     if type(actual) is not str or actual != expected:
         return _UNVERIFIED
 

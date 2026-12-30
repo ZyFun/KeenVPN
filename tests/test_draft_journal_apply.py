@@ -24,6 +24,7 @@ from keenvpn.application.draft_file_apply import FileStepFailure, FileStepResult
 from keenvpn.application.draft_journal import DraftJournalStatus
 from keenvpn.application.draft_journal_apply import ProcessChange, ProcessSnapshot, ProcessState, _run_draft_journal_apply
 from keenvpn.application.draft_session import draft_revision_token
+from keenvpn.application.draft_watchdog import DraftAccessWindow
 from keenvpn.application.source_baseline import capture_baseline
 from keenvpn.domain.config_document import ConfigDocument
 from keenvpn.domain.draft_candidate_state import build_draft_candidate
@@ -132,12 +133,13 @@ class DraftJournalFixture:
         self.token = draft_revision_token(self.revision)
 
     def apply(self, *, verify=lambda: True, mixed=False, lock=None,
-              requires_network_verification=False, verify_restored=None):
+              requires_network_verification=False, verify_restored=None, window=None):
         return _run_draft_journal_apply(
             self.drafts if lock is None else lock, self.files, DRAFT_ID, self.token, self.storage,
             self.journal, verify=verify, check_candidate=lambda _stored: None, native=self.native if mixed else None,
             process=self.process if mixed else None, process_change=self.target if mixed else None,
             requires_network_verification=requires_network_verification, verify_restored=verify_restored,
+            window=window, timeout_seconds=10 if window is not None else None,
         )
 
     def read_journal(self):
@@ -400,6 +402,7 @@ class DraftJournalApplyTests(DraftJournalFixture, unittest.TestCase):
             return False
 
         result = self.apply(verify=lambda: False, requires_network_verification=True,
+                            window=DraftAccessWindow(lambda: 0, lambda: True, lambda _: None),
                             verify_restored=check_original_route)
 
         self.assert_status(result, "recovery_required")
@@ -419,6 +422,7 @@ class DraftJournalApplyTests(DraftJournalFixture, unittest.TestCase):
             return True
 
         result = self.apply(mixed=True, verify=lambda: False, requires_network_verification=True,
+                            window=DraftAccessWindow(lambda: 0, lambda: True, lambda _: None),
                             verify_restored=check_original_mode)
 
         self.assert_status(result, "compensated")

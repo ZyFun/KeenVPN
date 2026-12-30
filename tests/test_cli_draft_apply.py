@@ -19,10 +19,12 @@ from keenvpn.adapters.draft_config_files import DraftConfigFiles
 from keenvpn.adapters.draft_journal_files import DraftJournalFiles
 from keenvpn.adapters.draft_session_files import DRAFT_FILE_NAME, DraftSessionFiles
 from keenvpn.adapters.geodata_files import XRAY_ASSET_DIRECTORY
-from keenvpn.adapters.router_sources import GeoCandidateFiles, GeoDatabaseFiles
+from keenvpn.adapters.router_sources import XRAY_PART_LIMIT, GeoCandidateFiles, GeoDatabaseFiles
 from keenvpn.adapters.xray_configs import XRAY_CONFIG_DIRECTORY
 from keenvpn.application.contract import ErrorCategory, ErrorDetail
 from keenvpn.application.draft_journal import DRAFT_JOURNAL_SCHEMA_VERSION
+from keenvpn.application.draft_journal_apply import _run_draft_journal_apply
+from keenvpn.application.draft_rollback import rollback_draft
 from keenvpn.application.draft_session import CreateDraft, CreateDraftHandler, draft_revision_token
 from keenvpn.application.ports import DraftSessionStoreError, DraftStoreFailure
 from keenvpn.application.saved_draft_apply import ApplySavedDraftHandler
@@ -209,6 +211,65 @@ class ApplyDraftMenuTests(unittest.TestCase):
         self.assertFalse(self.journal.is_clear())
         self.assertIn("draft_apply_recovery_required", self.flow("7\n1\n"))
 
+    def test_unnumbered_attempt_cannot_block_completed_menu_history(self):
+        self.assertIn("Изменения записаны.", self.flow("7\n3\n2\n"))
+        session = fixture.session(original=self.candidate, candidate=self.original)
+        revision = self.store.create_draft(session)
+        previous, = self.journals.glob("*.json")
+        content = previous.read_bytes()
+        backup, = self.backups.glob("*.json")
+        result = _run_draft_journal_apply(
+            self.store, self.files, session.draft_id, draft_revision_token(revision),
+            self.storage, self.journal, verify=lambda: True, check_candidate=lambda _stored: None,
+        )
+        self.assertEqual(list(self.journals.glob("*.json")), [previous])
+        self.assertEqual(list(self.backups.glob("*.json")), [backup])
+        self.assertEqual(result.code, "draft_journal_sequence_required")
+        self.assertEqual(previous.read_bytes(), content)
+        self.assertEqual(self.target.read_bytes(), self.candidate.xray_configs.parts[-1].content)
+        self.assertEqual(self.journal.next_sequence(), 2)
+        self.assertIn("Изменения записаны.", self.flow("7\n3\n2\n"))
+        self.assertEqual(self.journal.next_sequence(), 3)
+
+    def test_external_change_during_backup_sync_after_close_prevents_applied(self):
+        for defect in ("content", "mode"):
+            with self.subTest(defect=defect):
+                case = ApplyDraftMenuTests()
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                sync = os.fsync
+                changed = []
+
+                def edit_at_sync(descriptor):
+                    sync(descriptor)
+                    if changed or not case.journals.exists():
+                        return
+                    paths = list(case.journals.glob("journal-*.json"))
+                    if not paths:
+                        return
+                    events = json.loads(paths[0].read_bytes())["events"]
+                    if not events or events[-1]["stage"] != "close_draft" or events[-1]["phase"] != "finished":
+                        return
+                    backup, = case.backups.glob("apply-*.json")
+                    if os.path.samestat(backup.stat(), os.fstat(descriptor)):
+                        changed.append(defect)
+                        if defect == "content":
+                            case.target.write_bytes(b"{}")
+                        else:
+                            case.target.chmod(0o666)
+
+                with patch("os.fsync", side_effect=edit_at_sync):
+                    output = case.flow("7\n3\n2\n")
+                self.assertEqual(changed, [defect])
+                self.assertNotIn("Изменения записаны.", output)
+                self.assertIn("Требуется явное восстановление.", output)
+                log, = case.journals.glob("journal-*.json")
+                self.assertEqual(json.loads(log.read_bytes())["status"], "recovery_required")
+                if defect == "content":
+                    self.assertEqual(case.target.read_bytes(), b"{}")
+                else:
+                    self.assertEqual(case.target.stat().st_mode & 0o777, 0o666)
+
     def test_close_preserves_replaced_revision_and_requires_recovery(self):
         pending = self.store.read_draft()
         replacement = replace(pending.session, draft_id="1111abcd-0000-4000-8000-000000000020")
@@ -388,6 +449,100 @@ class ApplyDraftMenuTests(unittest.TestCase):
         self.assertEqual([(event["direction"], event["part_index"], event["failure"]) for event in files],
                          [("apply", 0, None), ("apply", 1, "read_failed"), ("compensate", 0, None)])
         self.assertTrue(self.journal.is_clear())
+
+    def _interrupted_file_return(self, count):
+        class Interrupted(BaseException):
+            pass
+
+        first, _ = self._save_two_file_draft()
+        revision = self.store.read_draft().revision
+        other = self.target.stat()
+        save = self.journal.save
+        confirmed = {}
+
+        def stop_after_publication(operation_id, content, expected):
+            digest = save(operation_id, content, expected)
+            if len(json.loads(content)["events"]) == 2 * count:
+                confirmed.update(operation_id=operation_id, expected_journal_revision=digest)
+                raise Interrupted()
+            return digest
+
+        with self.assertRaises(Interrupted), patch.object(self.journal, "save", side_effect=stop_after_publication):
+            self.flow("7\n3\n2\n")
+        self.assertIn("draft_apply_recovery_required", self.flow("7\n3\n"))
+        self.assertNotEqual(first.read_bytes(), self.original.xray_configs.parts[0].content)
+        result = rollback_draft(
+            self.store, self.files, self.storage, self.journal, **confirmed, expected_revision=revision,
+            verify_restored=lambda: first.read_bytes() == self.original.xray_configs.parts[0].content,
+        )
+        self.assertEqual(result.status, "compensated")
+        self.assertTrue(self.journal.is_clear())
+        return other, revision
+
+    def test_verified_rollback_after_one_publication_clears_only_this_pending_attempt(self):
+        other, revision = self._interrupted_file_return(1)
+        self.assertEqual(self.target.stat().st_ino, other.st_ino)
+        self.assertEqual(self.target.read_bytes(), self.part.content)
+        self.assertTrue(self.journal.is_clear())
+        self.assertIsNone(self.journal.last_applied_parts())
+        self.assertEqual(self.store.read_draft().revision, revision)
+        self.assertEqual(self.journal.next_sequence(), 2)
+        path, = self.journals.glob("*.json")
+        record = json.loads(path.read_bytes())
+        record["events"] = [e for e in record["events"] if e["stage"] != "verify_restored_route"]
+        path.write_text(json.dumps(record), encoding="ascii")
+        self.assertFalse(self.journal.is_clear())
+
+    def test_journal_tracks_only_simultaneously_published_inodes(self):
+        self._interrupted_file_return(2)
+        path, = self.journals.glob("*.json")
+        content = path.read_bytes()
+        # Публикации идут в порядке 0, 1, возврат 1, возврат 0.
+        for target, source in ((1, 0), (3, 2), (2, 0)):
+            with self.subTest(target=target, source=source):
+                document = json.loads(content)
+                versions = [e["publication"]["version"] for e in document["events"] if e["publication"]]
+                versions[target][1] = versions[source][1]
+                path.write_text(json.dumps(document), encoding="ascii")
+                self.assertFalse(self.journal.is_clear())
+                self.assertIn("draft_apply_recovery_required", self.flow("7\n3\n2\n"))
+                self.assertEqual(list(self.journals.glob("*.json")), [path])
+        # После возврата части 1 её прежний inode можно использовать для части 0.
+        document = json.loads(content)
+        versions = [e["publication"]["version"] for e in document["events"] if e["publication"]]
+        versions[3][1] = versions[1][1]
+        path.write_text(json.dumps(document), encoding="ascii")
+        self.assertTrue(self.journal.is_clear())
+
+    def test_terminal_history_rejects_inconsistent_sizes_and_full_versions(self):
+        self._interrupted_file_return(2)
+        path, = self.journals.glob("*.json")
+        content = path.read_bytes()
+        for defect in (0, 1, XRAY_PART_LIMIT + 1, "digest", "version"):
+            with self.subTest(defect=defect):
+                document = json.loads(content)
+                publications = [e for e in document["events"] if e["publication"]]
+                first, second, _, undo_first = publications
+                version = undo_first["publication"]["version"]
+                if defect == "digest":
+                    # Обе замены вернули один и тот же набор байтов.
+                    old = first["before_sha256"]
+                    same = second["before_sha256"]
+                    for event in document["events"] + document["file_plan"]:
+                        for key in ("before_sha256", "after_sha256"):
+                            if event[key] == old:
+                                event[key] = same
+                    version[4] = publications[2]["publication"]["version"][4] + 1
+                elif defect == "version":
+                    self.assertNotEqual(second["after_sha256"], undo_first["after_sha256"])
+                    version[:] = second["publication"]["version"]
+                else:
+                    version[4] = defect
+                path.write_text(json.dumps(document), encoding="ascii")
+                self.assertFalse(self.journal.is_clear())
+                with self.assertRaises(Exception):
+                    self.journal.next_sequence()
+                self.assertIn("draft_apply_recovery_required", self.flow("7\n3\n2\n"))
 
     def test_close_requires_persisted_start_event_before_removal(self):
         saved = self.store.read_draft()
@@ -778,6 +933,28 @@ class ApplyDraftMenuTests(unittest.TestCase):
         del document["file_plan"]
         path.write_text(json.dumps(document), encoding="ascii")
         self.assertFalse(self.journal.is_clear())
+
+    def test_missing_sequence_blocks_following_attempts(self):
+        self.assertIn("Изменения записаны.", self.flow("7\n3\n2\n"))
+        path, = self.journals.glob("*.json")
+        record = json.loads(path.read_bytes())
+        record["sequence"] = 2
+        path.write_text(json.dumps(record), encoding="ascii")
+        self.assertFalse(self.journal.is_clear())
+        self.assertIn("draft_apply_recovery_required", self.flow("7\n3\n"))
+
+    def test_compensated_journal_cannot_reuse_the_forward_publication(self):
+        with patch.object(self.handler, "_verify_assets", side_effect=(True, True, False)):
+            self.assertIn("Предыдущее состояние восстановлено.", self.flow("7\n3\n2\n"))
+        self.assertTrue(self.journal.is_clear())
+        path, = self.journals.glob("*.json")
+        document = json.loads(path.read_bytes())
+        forward, reverse = [event for event in document["events"] if event["publication"] is not None]
+        reverse["publication"] = forward["publication"]
+        path.write_text(json.dumps(document), encoding="ascii")
+        self.assertFalse(self.journal.is_clear())
+        self.assertIn("draft_apply_recovery_required", self.flow("7\n3\n2\n"))
+        self.assertEqual(self.target.read_bytes(), self.part.content)
 
     def test_compensated_journal_requires_matching_reverse_write(self):
         with patch.object(self.handler, "_verify_assets", side_effect=(True, True, False)):

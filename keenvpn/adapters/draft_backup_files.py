@@ -1,5 +1,7 @@
 """Проверенная запись копии применения в выделенный приватный каталог."""
 
+from contextlib import AbstractContextManager
+
 from keenvpn.adapters.draft_operation_files import ApplyPrivateFile
 from keenvpn.application.draft_backup import DraftBackupStorageError
 from keenvpn.domain.draft_session import valid_draft_id
@@ -42,6 +44,9 @@ class DraftBackupFiles:
         # Хранилище подтверждает post-fsync чтение и идентичность файла.
         return backup._write_file(content, expected_revision=None)
 
+    def pin_backup(self, backup_id: str) -> AbstractContextManager[None]:
+        return self._file(backup_id).pin_version()
+
     def confirm(self, backup_id: str, expected_sha256: str) -> None:
         """Повторно подтвердить опубликованную копию перед продолжением apply."""
         if not valid_metadata_revision(expected_sha256):
@@ -51,3 +56,7 @@ class DraftBackupFiles:
             if directory is None:
                 raise DraftBackupStorageError()
             backup._confirm(directory, expected_sha256)
+
+    def read_confirmed(self, backup_id: str, expected_sha256: str) -> bytes:
+        """Прочитать конкретную копию под блокировкой её каталога."""
+        return self._file(backup_id).read_confirmed(expected_sha256)

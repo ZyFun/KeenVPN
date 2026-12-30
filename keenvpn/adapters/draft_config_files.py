@@ -274,6 +274,17 @@ class DraftConfigFiles(SourceFingerprints):
             return FileStepResult(None, cleanup.failed, result)
         return FileStepResult(result, cleanup.failed)
 
+    def check_xray_directory_metadata(self, expected: FileMetadata) -> FileStepFailure | None:
+        """Не публиковать конфигурацию после изменения доступа к каталогу."""
+        try:
+            with walk_directory(self._xray, _unavailable) as directory:
+                confirm_directory_path(self._xray, directory)
+                if _metadata(os.fstat(directory)) != expected:
+                    return FileStepFailure.CONFLICT
+        except (OSError, RouterReadError):
+            return FileStepFailure.READ_FAILED
+        return None
+
     def check_draft_file_publication(
         self, target: DraftFileTarget, expected: FilePublication,
     ) -> FileStepFailure | None:
@@ -327,6 +338,9 @@ class DraftConfigFiles(SourceFingerprints):
                     if staging is not None and _version(_entry(staging, _TEMP_FILE)) != _version(staged):
                         return FileStepFailure.WRITE_FAILED
                     creating = staging is not None and original is None
+                    if (change.expected_directory_metadata is not None
+                            and _metadata(os.fstat(parent)) != change.expected_directory_metadata):
+                        return FileStepFailure.CONFLICT
                     publication_attempted = True
                     try:
                         if staging is None:

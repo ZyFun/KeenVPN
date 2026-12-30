@@ -31,6 +31,7 @@ class DraftFileChange:
     restore_metadata: FileMetadata | None = None
     expected_version: tuple[int, ...] | None = None
     expected_parent: tuple[int, int] | None = None
+    expected_directory_metadata: FileMetadata | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -89,6 +90,7 @@ class DraftConfigFileSource(DraftBackupSource, SourceFingerprintSource, Protocol
     ) -> FileStepResult:
         """Проверить исходное состояние через check_current непосредственно перед записью.
 
+        После проверки сверить expected_directory_metadata на открытом каталоге.
         При code=None состояние файла подтверждено, в том числе при сбое очистки.
         """
         ...
@@ -135,9 +137,10 @@ def check_file_source(
     return None
 
 
-def plan_draft_files(
-    original: PreparedSnapshot, candidate: PreparedSnapshot, files: DraftConfigFileSource,
+def draft_file_changes(
+    original: PreparedSnapshot, candidate: PreparedSnapshot,
 ) -> tuple[PlannedFileChange, ...] | ErrorDetail:
+    """Определить полный порядок шагов независимо от направления и возможностей записи."""
     changes = []
     for source, before in original.sources.items():
         after = candidate.sources[source]
@@ -159,14 +162,33 @@ def plan_draft_files(
             if old == new:
                 continue
             target = DraftFileTarget(source, part)
-            if not files.supports_file_name(target):
-                return _INVALID_FILE_NAME
-            if new is not None and len(new) > files.file_size_limit(target):
-                return _FILE_TOO_LARGE
             changes.append(PlannedFileChange(target, old, new))
+    return tuple(changes)
+
+
+def check_file_target(
+    files: DraftConfigFileSource, target: DraftFileTarget, content: bytes | None,
+) -> ErrorDetail | None:
+    if not files.supports_file_name(target):
+        return _INVALID_FILE_NAME
+    if content is not None and len(content) > files.file_size_limit(target):
+        return _FILE_TOO_LARGE
+    return None
+
+
+def plan_draft_files(
+    original: PreparedSnapshot, candidate: PreparedSnapshot, files: DraftConfigFileSource,
+) -> tuple[PlannedFileChange, ...] | ErrorDetail:
+    changes = draft_file_changes(original, candidate)
+    if isinstance(changes, ErrorDetail):
+        return changes
+    for item in changes:
+        error = check_file_target(files, item.target, item.content)
+        if error is not None:
+            return error
     if any(item.before is None for item in changes) and not files.supports_exclusive_rename():
         return _EXCLUSIVE_RENAME_UNAVAILABLE
-    return tuple(changes)
+    return changes
 
 
 def bind_draft_files(
@@ -182,7 +204,9 @@ def bind_draft_files(
         key = item.target.source, item.target.part
         if key not in metadata or (metadata[key] is None) != (item.before is None):
             return _INVALID_BACKUP
-        changes.append(DraftFileChange(item.target, item.content, metadata.pop(key)))
+        directory = backup.xray_directory if item.target.source is BaselineSource.XRAY_CONFIGS else None
+        changes.append(DraftFileChange(item.target, item.content, metadata.pop(key),
+                                       expected_directory_metadata=directory))
     return _INVALID_BACKUP if metadata else tuple(changes)
 
 
@@ -191,8 +215,7 @@ def check_file_creations(
 ) -> ErrorDetail | None:
     targets = tuple(item.target for item in changes
                     if item.original_metadata is None or (include_restores and item.content is None))
-    if targets and ((include_restores and not files.supports_exclusive_rename())
-                    or not files.supports_exclusive_rename_in(targets)):
+    if targets and (not files.supports_exclusive_rename() or not files.supports_exclusive_rename_in(targets)):
         return _EXCLUSIVE_RENAME_UNAVAILABLE
     return None
 

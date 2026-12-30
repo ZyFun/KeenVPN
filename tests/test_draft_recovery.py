@@ -35,7 +35,7 @@ class Interrupted(BaseException):
     """Имитировать выход без обработки отказа."""
 
 
-class DraftRecoveryTests(unittest.TestCase):
+class DraftRecoveryFixture:
     def setUp(self):
         self.case = case = menu_fixture.ApplyDraftMenuTests()
         case.setUp()
@@ -45,7 +45,7 @@ class DraftRecoveryTests(unittest.TestCase):
         self.active = case.router.directory / DRAFT_FILE_NAME
         self.initial = self.active.read_bytes()
 
-    def reopen(self):
+    def reopen(self, *, legacy=False):
         case = self.case
         root = case.router.root
         identity = root.stat().st_dev, root.stat().st_ino
@@ -61,7 +61,8 @@ class DraftRecoveryTests(unittest.TestCase):
         case.sources = replace(case.sources, drafts=store, draft_apply=self.apply)
         self.handler = self.apply.recovery
         self.log, = case.journals.glob("journal-*.json")
-        self.receipt, = case.journals.glob("receipt-*")
+        self.receipt = self.log.with_name("receipt-" + self.log.stem.removeprefix("journal-"))
+        self.assertEqual(list(case.journals.glob("receipt-*")), [] if legacy else [self.receipt])
         self.copy, = case.backups.glob("apply-*.json")
 
     def interrupt(self, events=2, *, undo=False):
@@ -78,6 +79,31 @@ class DraftRecoveryTests(unittest.TestCase):
             self.case.flow("2\n5\n2\n" if undo else "7\n3\n2\n")
         self.reopen()
 
+    def blocked(self):
+        before = self.case.router.snapshot()
+        output = self.case.flow("2\n5\n")
+        self.assertNotIn("Подтвердить возврат", output)
+        self.assertIn("draft_apply_recovery_required", self.case.flow("7\n3\n"))
+        self.assertEqual(before, self.case.router.snapshot())
+
+    def legacy_return(self):
+        self.interrupt()
+        document = json.loads(self.log.read_bytes())
+        del document["receipt_required"]
+        legacy = json.dumps(document, separators=(",", ":")).encode("ascii")
+        expected = metadata_revision(legacy)
+        self.log.write_bytes(legacy)
+        self.receipt.unlink()
+        self.blocked()
+        return rollback_draft(
+            self.case.store, self.files, self.storage, self.journal,
+            operation_id=document["operation_id"], expected_revision=metadata_revision(self.initial),
+            expected_journal_revision=expected,
+            verify_restored=lambda: self.first.read_bytes() == self.case.original.xray_configs.parts[0].content,
+        )
+
+
+class DraftRecoveryTests(DraftRecoveryFixture, unittest.TestCase):
     def test_header_read_only_and_refusal_in_both_layouts(self):
         self.interrupt()
         before = self.case.router.snapshot()
@@ -186,13 +212,6 @@ class DraftRecoveryTests(unittest.TestCase):
         self.reopen()
         self.assertIs(self.handler.prepare().state, RecoveryState.CONFLICT)
         self.blocked()
-
-    def blocked(self):
-        before = self.case.router.snapshot()
-        output = self.case.flow("2\n5\n")
-        self.assertNotIn("Подтвердить возврат", output)
-        self.assertIn("draft_apply_recovery_required", self.case.flow("7\n3\n"))
-        self.assertEqual(before, self.case.router.snapshot())
 
     def test_started_close_does_not_allow_rollback(self):
         self.interrupt(9)
@@ -386,20 +405,7 @@ class DraftRecoveryTests(unittest.TestCase):
         self.blocked()
 
     def test_legacy_v3_requires_external_revisions_and_still_allows_manual_return(self):
-        self.interrupt()
-        document = json.loads(self.log.read_bytes())
-        document.pop("receipt_required", None)
-        legacy = json.dumps(document, separators=(",", ":")).encode("ascii")
-        expected = metadata_revision(legacy)
-        self.log.write_bytes(legacy)
-        self.receipt.unlink()
-        self.blocked()
-        result = rollback_draft(
-            self.case.store, self.files, self.storage, self.journal,
-            operation_id=document["operation_id"], expected_revision=metadata_revision(self.initial),
-            expected_journal_revision=expected,
-            verify_restored=lambda: self.first.read_bytes() == self.case.original.xray_configs.parts[0].content,
-        )
+        result = self.legacy_return()
         self.assertEqual(result.status, "compensated")
         self.assertTrue(self.journal.is_clear())
         self.assertFalse(self.receipt.exists())

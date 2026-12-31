@@ -105,8 +105,9 @@ def _guarded_error(error: ErrorDetail, fallback: ErrorDetail) -> ErrorDetail:
 def _execute(
     journal: DraftJournal, steps: list[_Step], check_backup: Callable[[], FileStepFailure | None],
     check_process: Callable[[], FileStepFailure | None], check_draft: Callable[[], FileStepFailure | None],
-    compensate: Callable[[], DraftJournalStatus], window: DraftAccessWindow | None,
-) -> DraftJournalStatus:
+    window: DraftAccessWindow | None,
+) -> DraftJournalStatus | None:
+    """Выполнить прямые шаги. None означает, что требуется компенсация."""
     if not journal.persist():
         return DraftJournalStatus.REJECTED
     completed = False
@@ -144,7 +145,7 @@ def _execute(
 
     if not completed:
         return DraftJournalStatus.RECOVERY_REQUIRED if cleanup_failed else DraftJournalStatus.REJECTED
-    return compensate()
+    return None
 
 
 def run_guarded_draft_apply(
@@ -468,18 +469,12 @@ def _run_draft_journal_apply(
             sequence=sequence,
         )
 
-        def compensate() -> DraftJournalStatus:
-            return _compensate_draft(
-                stored, backup, journal, files, storage, check_revision, native, process, process_change,
-                verify_restored=verify_restored,
-            )
-
         error = check_unnumbered_history()
         if error is not None:
             return error
         if window is not None and not window.arm(backup.backup_id, timeout_seconds):
             return WATCHDOG_UNAVAILABLE
-        status = _execute(journal, steps, check_backup, check_process, check_draft, compensate, window)
+        status = _execute(journal, steps, check_backup, check_process, check_draft, window)
         if status is DraftJournalStatus.APPLIED and close_session:
             def close_draft() -> _Outcome:
                 nonlocal closed
@@ -495,8 +490,14 @@ def _run_draft_journal_apply(
                 status = DraftJournalStatus.RECOVERY_REQUIRED
         if status is DraftJournalStatus.APPLIED and check_applied_and_backup() is not None:
             status = DraftJournalStatus.RECOVERY_REQUIRED
-        if not journal.persist(status) and status is not DraftJournalStatus.REJECTED:
-            status = DraftJournalStatus.RECOVERY_REQUIRED
+        if status is None:
+            verify_return = _compensate_draft(
+                stored, backup, journal, files, storage, check_revision, native, process, process_change,
+                verify_restored=verify_restored,
+            )
+            status = journal.finish(DraftJournalStatus.COMPENSATED, verify_return)
+        else:
+            status = journal.finish(status, lambda: check_applied_and_backup() is None)
         return DraftJournalApplyResult(backup, status, tuple(journal.events), journal.confirmed_events, journal.failed)
 
     def lock_release_failed(result: DraftJournalApplyResult | ErrorDetail) -> DraftJournalApplyResult | DraftFileApplyRejection:

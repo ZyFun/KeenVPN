@@ -34,11 +34,11 @@ class DraftFailureTests(DraftRecoveryFixture, unittest.TestCase):
         return document
 
     @contextmanager
-    def fail_terminal_sync(self, status, *, legacy=False, before_error=None):
-        """Отказать при синхронизации каталога после последней замены итога."""
+    def terminal_sync(self, status, *, legacy=False, intervene=None, fail=False):
+        """Вмешаться при синхронизации каталога после последней замены итога."""
         replace = _JournalFile._replace
         fsync = os.fsync
-        failures = []
+        calls = []
 
         def publish(file, directory, content, revision):
             if file.file_name.startswith("journal-" if legacy else "receipt-"):
@@ -48,21 +48,95 @@ class DraftFailureTests(DraftRecoveryFixture, unittest.TestCase):
                     log, = self.case.journals.glob("journal-*.json")
                     record = json.loads(log.read_bytes())
                 if record["status"] == status and "pending_check" not in record:
-                    def fail(fd):
-                        if fd == directory and not failures:
-                            failures.append(status)
-                            if before_error is not None:
-                                before_error()
-                            raise OSError(errno.EIO, "TEST_ошибка_синхронизации")
+                    def sync(fd):
+                        if fd == directory and not calls:
+                            calls.append(status)
+                            if intervene is not None:
+                                intervene()
+                            if fail:
+                                raise OSError(errno.EIO, "TEST_ошибка_синхронизации")
                         return fsync(fd)
 
-                    with patch.object(os, "fsync", fail):
+                    with patch.object(os, "fsync", sync):
                         return replace(file, directory, content, revision)
             return replace(file, directory, content, revision)
 
         with patch.object(_JournalFile, "_replace", publish):
             yield
-        self.assertEqual(failures, [status])
+        self.assertEqual(calls, [status])
+
+    def fail_terminal_sync(self, status, *, legacy=False, before_error=None):
+        return self.terminal_sync(status, legacy=legacy, intervene=before_error, fail=True)
+
+    def test_republished_candidate_during_successful_receipt_sync_blocks_history(self):
+        replaced = []
+
+        def republish():
+            other = self.first.with_suffix(".other")
+            other.write_bytes(self.first.read_bytes())
+            other.chmod(self.first.stat().st_mode & 0o7777)
+            replaced.append(other.stat().st_ino)
+            os.replace(other, self.first)
+
+        with self.terminal_sync("applied", intervene=republish):
+            output = self.case.flow("7\n3\n2\n")
+        self.assertNotIn("Изменения записаны.", output)
+        self.assertIn("Требуется явное восстановление.", output)
+        self.reopen()
+        self.assertFalse(self.active.exists())
+        self.assertEqual(replaced, [self.first.stat().st_ino])
+        self.assertEqual(self.first.read_bytes(), self.candidate.xray_configs.parts[0].content)
+        self.assert_pair("recovery_required")
+        self.blocked()
+
+    def test_external_edit_during_final_automatic_return_is_not_a_success(self):
+        write = draft_config_files.write_all
+
+        def limit_second(fd, content):
+            if content == self.candidate.xray_configs.parts[1].content:
+                _short_write(fd, content)
+            write(fd, content)
+
+        with patch.object(draft_config_files, "write_all", limit_second), self.terminal_sync(
+            "compensated", intervene=lambda: self.first.write_bytes(b"{}"),
+        ):
+            output = self.case.flow("7\n3\n2\n")
+        self.assertNotIn("Предыдущее состояние восстановлено.", output)
+        self.assertIn("Требуется явное восстановление.", output)
+        self.reopen()
+        self.assertEqual(self.first.read_bytes(), b"{}")
+        self.assertEqual(self.second.read_bytes(), self.case.part.content)
+        self.assert_pair("recovery_required")
+        self.blocked()
+
+    def test_legacy_return_late_conflict_does_not_create_receipt(self):
+        with self.terminal_sync("compensated", legacy=True, intervene=lambda: self.first.write_bytes(b"{}")):
+            result = self.legacy_return()
+        self.assertEqual(result.status, "recovery_required")
+        self.reopen(legacy=True)
+        self.assertEqual(self.first.read_bytes(), b"{}")
+        self.assertEqual(json.loads(self.log.read_bytes())["status"], "recovery_required")
+        self.blocked()
+
+    def test_successful_save_followed_by_foreign_receipt_cannot_authorize_rewrite(self):
+        save = self.case.journal.save
+        receipts = []
+
+        def replace_receipt(operation, content, revision):
+            result = save(operation, content, revision)
+            if json.loads(content)["status"] == "applied":
+                receipt, = self.case.journals.glob("receipt-*")
+                receipts.append(b"0" * 64 + receipt.read_bytes()[64:])
+                receipt.write_bytes(receipts[-1])
+            return result
+
+        with patch.object(self.case.journal, "save", replace_receipt):
+            output = self.case.flow("7\n3\n2\n")
+        self.assertIn("Требуется явное восстановление.", output)
+        self.reopen()
+        self.assertEqual(receipts, [self.receipt.read_bytes()])
+        self.assertEqual(json.loads(self.log.read_bytes())["status"], "applied")
+        self.blocked()
 
     def test_receipt_sync_failure_after_close_blocks_future_writes(self):
         with self.fail_terminal_sync("applied"):

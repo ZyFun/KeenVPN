@@ -73,6 +73,23 @@ class DraftWatchdogTests(DraftJournalFixture, unittest.TestCase):
         self.assertEqual(self.first.read_bytes(), CANDIDATE)
         self.assertIsNone(self.drafts.read_draft())
 
+    def test_lost_backup_during_terminal_save_cancels_confirmed_watchdog_success(self):
+        save = self.journal.save
+
+        def lose_backup(operation, content, revision):
+            if json.loads(content)["status"] == "applied":
+                backup, = self.backups.glob("apply-*.json")
+                backup.unlink()
+            return save(operation, content, revision)
+
+        with patch.object(self.journal, "save", lose_backup):
+            result = self.guarded(watchdog=PosixDraftWatchdog())
+        self.assertIs(result, DraftJournalStatus.RECOVERY_REQUIRED)
+        self.assertEqual(self.read_journal()["status"], "recovery_required")
+        self.assertEqual(list(self.backups.glob("apply-*.json")), [])
+        self.assertEqual(self.first.read_bytes(), CANDIDATE)
+        self.assertIsNone(self.drafts.read_draft())
+
     def test_menu_distinguishes_live_watchdog_from_completed_unnumbered_attempt(self):
         inspection = InspectDraftRecoveryHandler(self.drafts.lock_for_apply, self.journal)
         states = []

@@ -375,6 +375,23 @@ class DraftRollbackTests(DraftJournalFixture, unittest.TestCase):
             self.assert_status(self.rollback(), "recovery_required")
         self.assertFalse(self.first.exists())
 
+    def test_new_process_revision_during_terminal_save_blocks_rollback_success(self):
+        self.save(self.mixed_candidate)
+        self.interrupt("process", mixed=True)
+        save = self.journal.save
+
+        def restart(operation, content, revision):
+            if json.loads(content)["status"] == "compensated":
+                self.process.snapshot = replace(self.process.snapshot, revision="c" * 64)
+            return save(operation, content, revision)
+
+        with patch.object(self.journal, "save", restart):
+            self.assert_status(self.rollback(), "recovery_required")
+        self.assertEqual(self.process.snapshot, ProcessSnapshot(ProcessState(True, False), "c" * 64))
+        self.assertEqual(len(self.process.calls), 1)
+        self.assertEqual(len(self.native.calls), 1)
+        self.assertEqual(self.first.read_bytes(), ORIGINAL)
+
     def test_foreign_edit_during_final_journal_confirmation_blocks_terminal_success(self):
         self.save(self.file_candidate)
         self.interrupt("file")

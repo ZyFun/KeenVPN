@@ -271,29 +271,26 @@ class DraftRecoveryHandler(InspectDraftRecoveryHandler):
             return (dependencies() and compare_baseline(self._files, stored.session.baseline) is None
                     and revision() is None)
 
-        status = _compensate_draft(
+        verify_return = _compensate_draft(
             stored, plan.backup, journal, self._files, self._storage, revision, None, None, None,
             verify_restored=restored, saved_plan=plan, check_dependencies=dependencies,
         )
-        if status is not DraftJournalStatus.COMPENSATED:
-            journal.persist(status)
+        if verify_return is None:
+            journal.persist(DraftJournalStatus.RECOVERY_REQUIRED)
             return self._unconfirmed(record)
         # Предварительный итог не разрешает новое применение. При отказе
         # после его записи следующий вход допускает только повторную сверку.
+        status = DraftJournalStatus.COMPENSATED
         if not journal.pending_check and not journal.persist(status, pending_check=True):
             return self._unconfirmed(record)
         if not restored() or not current():
             return self._unconfirmed(record)
-        if not journal.persist(status):
-            return self._unconfirmed(record)
         # За время закрепления итога в обход блокировки могли заменить
         # возвращённый файл или удалить копию. Не трогать чужую версию
         # журнала даже при попытке зафиксировать поздний отказ.
-        try:
-            verified = self._journals.is_clear() is True and restored() and current()
-        except Exception:
-            verified = False
-        if not verified:
-            journal.record_late_failure()
+        def confirmed_return() -> bool:
+            return self._journals.is_clear() is True and restored() and current()
+
+        if journal.finish(status, confirmed_return) is not DraftJournalStatus.COMPENSATED:
             return self._unconfirmed(record)
         return RecoveryView(RecoveryState.RESTORED, view.applied, view.applied, DraftStage.VERIFY, True)

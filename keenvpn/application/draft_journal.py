@@ -346,15 +346,29 @@ class DraftJournal:
         self.failed = True
         return FileStepFailure.READ_FAILED
 
-    def record_late_failure(self) -> bool:
-        """Закрепить только отказ после заново подтверждённого итога возврата.
+    def finish(self, status: DraftJournalStatus, verify: Callable[[], bool] | None) -> DraftJournalStatus:
+        """Записать итог и перед сообщением об успехе повторно сверить состояние.
 
-        Даже при восстановлении доступа общий запрет записи остаётся в силе.
-        Обновление проверяет обе ревизии ещё раз при замене пары файлов.
+        Без проверки, в том числе при незавершённой компенсации, успех записывать нельзя.
         """
-        if self._revision != metadata_revision(self._encode(DraftJournalStatus.COMPENSATED)):
-            return False
-        return self._record_failure_after(self._revision)
+        if status in (DraftJournalStatus.REJECTED, DraftJournalStatus.RECOVERY_REQUIRED):
+            self.persist(status)
+            return status
+        if verify is None:
+            self.persist(DraftJournalStatus.RECOVERY_REQUIRED)
+            return DraftJournalStatus.RECOVERY_REQUIRED
+        if not self.persist(status):
+            return DraftJournalStatus.RECOVERY_REQUIRED
+
+        # Сохранить ревизию именно нашего итога до обращений к внешним портам.
+        revision = self._revision
+        try:
+            if verify() is True:
+                return status
+        except Exception:
+            pass
+        self._record_failure_after(revision)
+        return DraftJournalStatus.RECOVERY_REQUIRED
 
     def _record_failure_after(self, revision: str) -> bool:
         if self.while_pinned(lambda: self._check_revision(revision)) is not None:

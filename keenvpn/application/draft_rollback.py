@@ -177,8 +177,12 @@ def _compensate_draft(
     native: DraftNativePort | None, process: DraftProcessPort | None, process_change: ProcessChange | None,
     *, verify_restored: Callable[[], bool] | None, saved_plan: _Plan | None = None,
     check_dependencies: Callable[[], bool] | None = None,
-) -> DraftJournalStatus:
-    """Общий путь для текущего исполнителя и подтверждённого сохранённого префикса."""
+) -> Callable[[], bool] | None:
+    """Вернуть подтверждённые шаги и предоставить сверку результата под той же блокировкой.
+
+    При незавершённом возврате вернуть None. После успеха сверять именно
+    публикации и ревизию процесса, полученные при этом возврате.
+    """
     forward = [event for event in journal.events[1::2] if event.direction is StageDirection.APPLY]
     completed = [event for event in forward if event.failure is None]
     returning = [event for event in journal.events if event.direction is StageDirection.COMPENSATE]
@@ -296,11 +300,11 @@ def _compensate_draft(
         try:
             checked = prepare()
         except Exception:
-            return DraftJournalStatus.RECOVERY_REQUIRED
+            return None
     else:
         checked = _run_step(journal, _Step(DraftStage.VERIFY, prepare), StageDirection.COMPENSATE)
     if checked is None or journal.failed or checked.failure is not None or not (reverse or restored):
-        return DraftJournalStatus.RECOVERY_REQUIRED
+        return None
     # Не повторять уже подтверждённые шаги проверки. После перезапуска
     # дополнительно проверить фактический результат перед терминальной записью.
     final_started = any(event.stage is DraftStage.VERIFY for event in returning[2:])
@@ -316,16 +320,16 @@ def _compensate_draft(
         check = None if step.stage is DraftStage.VERIFY else check_state
         outcome = _run_step(journal, step, StageDirection.COMPENSATE, check=check)
         if outcome is None or journal.failed or outcome.failure is not None or outcome.cleanup_failed:
-            return DraftJournalStatus.RECOVERY_REQUIRED
+            return None
     # Во время закрепления результата последней проверки состояние могло измениться.
     try:
         if (route_checked or final_started) and verify_restored is not None and verify_restored() is not True:
-            return DraftJournalStatus.RECOVERY_REQUIRED
+            return None
         if any(event.cleanup_failed for event in forward) or check_state() is not None:
-            return DraftJournalStatus.RECOVERY_REQUIRED
+            return None
     except Exception:
-        return DraftJournalStatus.RECOVERY_REQUIRED
-    return DraftJournalStatus.COMPENSATED
+        return None
+    return lambda: check_before_write() is None
 
 
 def rollback_draft(
@@ -362,12 +366,11 @@ def rollback_draft(
                 journal, plan = _resume(stored, storage, journals, operation_id, expected_journal_revision)
             except Exception:
                 return JOURNAL_PENDING
-            status = _compensate_draft(
+            verify_return = _compensate_draft(
                 stored, plan.backup, journal, files, storage, check_revision, native, process, plan.process,
                 verify_restored=verify_restored, saved_plan=plan,
             )
-            if not journal.persist(status):
-                status = DraftJournalStatus.RECOVERY_REQUIRED
+            status = journal.finish(DraftJournalStatus.COMPENSATED, verify_return)
             return DraftJournalApplyResult(
                 plan.backup, status, tuple(journal.events), journal.confirmed_events, journal.failed,
             )

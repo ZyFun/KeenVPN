@@ -12,6 +12,7 @@
 | `InspectConnectionLink` | `InspectConnectionLinkHandler` | Разбирает ссылку подключения и показывает её формат без значений полей |
 | `InspectConnectionProfile` | `InspectConnectionProfileHandler` | Читает профиль по ID и показывает его общую структуру без имени и параметров подключения |
 | `InspectProfileLink` | `InspectProfileLinkHandler` | Проверяет сборку общего профиля из URI в памяти через реестр, возвращает только общую структуру |
+| `list_profiles`, `add_profile_link` | `ProfileLibraryHandler` | [Читает библиотеку, готовит и подтверждает добавление](#библиотека-профилей) без применения в Xray |
 | `InspectProtocolSupport` | `InspectProtocolSupportHandler` | Проверяет доступность модуля и операции по [явному реестру](protocol-registry.md), не выполняя операцию |
 | `ExplainRoute` | `ExplainRouteHandler` | Строит [статическое объяснение маршрута](routing-explanation.md) по правилам из порта или по политике импортированной схемы (`from_import`) |
 | `ResolveKeeneticPolicy` | `ResolveKeeneticPolicyHandler` | Находит ID [политики Keenetic](keenetic-policies.md) по описанию в текущем списке источника; неоднозначность не разрешает сам |
@@ -144,6 +145,10 @@ Keenetic, конфигурации Xray и XKeen и существующей у�
 | --- | --- |
 | `invalid_request` / `unsupported_contract_version` | `update_interface` |
 | `invalid_request` / `invalid_command` | нет: дефект вызывающего кода, действия у пользователя нет |
+| `source_failed` / `profile_library_busy` | `retry_later` |
+| `source_failed` / `profile_revision_conflict`, `profile_write_unconfirmed` | `open_view` |
+| `source_failed` / `profile_library_unsafe` | `preserve_file` |
+| `invalid_source_data` / `invalid_profile_library` | `preserve_file` |
 | `source_failed` / `metadata_store_busy` | `retry_later` |
 | `source_failed` / `metadata_revision_conflict`, `metadata_write_unconfirmed`, `metadata_store_failed` | `open_view` |
 | `invalid_source_data` / `invalid_metadata_store_result` | `open_view` |
@@ -185,8 +190,8 @@ source=None)`. Пустой кортеж — отказ не вызван кон
 
 | Поле | Значения |
 | --- | --- |
-| `subject` (`ConflictSubject`) | `draft` — сессия черновика; `metadata` — метаданные менеджера; `source` — управляемый источник исходных отпечатков |
-| `source` | Значение [`BaselineSource`](draft-session.md#исходные-отпечатки) у записи `source` либо `null` для источника, неизвестного этой версии; у `draft` и `metadata` всегда `null` |
+| `subject` (`ConflictSubject`) | `draft` — сессия черновика; `metadata` — метаданные менеджера, `profile_library` — библиотека профилей, `source` — управляемый источник исходных отпечатков |
+| `source` | Значение [`BaselineSource`](draft-session.md#исходные-отпечатки) у записи `source` либо `null` для источника, неизвестного этой версии; у `draft`, `metadata` и `profile_library` всегда `null` |
 | `expected` (`ConflictState`) | Что ожидала команда: `present` — объект в известной ей ревизии, `absent` — объекта быть не должно, `unknown` — состояние не зафиксировано |
 | `found` (`ConflictState`) | Что найдено: `present`, `absent`, `changed` — объект другой или другой ревизии (только при ожидаемом `present`), `unknown` — состояние не установлено |
 
@@ -200,6 +205,7 @@ source=None)`. Пустой кортеж — отказ не вызван кон
 
 | Отказ | Запись конфликта |
 | --- | --- |
+| `source_failed` / `profile_revision_conflict` при подтверждении | `profile_library` с ожидаемым снимком `present` и результатом `unknown` |
 | `unsupported` / `draft_exists` | `draft`: ожидалось `absent`, найдено `present` |
 | `unsupported` / `draft_mismatch` | `draft`: ожидалось `present`, найдено `changed` |
 | `source_failed` / `draft_revision_conflict` — токен ревизии команды устарел | `draft`: ожидалось `present`, найдено `changed` |
@@ -615,6 +621,38 @@ assert result.data.protocol == "trojan"
 Текст и цепочка внешних исключений в результат не попадают. `KeyboardInterrupt`
 и `SystemExit` проходят наружу. Ошибка источника, отсутствие и несовместимый
 формат не превращаются в успешный просмотр.
+
+## Библиотека профилей
+
+`application.profile_library.ProfileLibraryHandler` получает порт
+`ProfileLibrary` с чтением по UUID, снимком библиотеки и созданием записи
+по ревизии. Для добавления нужна [фабрика](connection-profile.md#сборка-через-реестр).
+Для каждого диалога создаётся отдельный обработчик.
+
+- `inspect()` возвращает `list_profiles` со списком безопасных
+  `ConnectionProfileView`. Просмотр и подготовка отклоняют снимки без ревизии,
+  повторы UUID, неверные типы и неизвестные версии. Чтение Xray не заполняет библиотеку.
+- `prepare(link)` принимает строку из закрытого поля, готовит профиль и
+  запоминает его с ревизией в памяти. В `add_profile_link` возвращается
+  `ProfileAddition`. В `to_dict()` видны действие `add_to_library`,
+  безопасный профиль, счётчики `before`, `after` и `activate=false`.
+  Имя, пароль, ссылка и ревизия в представление не попадают.
+- `confirm(preview, confirmed=True)` принимает только тот же объект
+  предпросмотра. Любая попытка подтверждения или новый ввод делают старый
+  предпросмотр недействительным. При отмене интерфейс может закрыть диалог,
+  освободив обработчик. После [записи и повторного чтения](connection-profile.md#приватная-библиотека-на-data)
+  обработчик сверяет идентичность и все поля параметров, включая секретные.
+  При совпадении возвращается `ConnectionProfileView` с тем же UUID.
+
+Неверное подтверждение даёт `invalid_command`. Отказы разбора сохраняют
+коды фабрики. Достижение заданного интерфейсом предела `max_profiles`
+даёт `unsupported / profile_list_limit`. Если нет поддержки атомарного
+переименования без замены, предварительная проверка возвращает
+`unsupported / profile_atomic_unavailable`. Недоступность DATA даёт
+`profile_library_unavailable`, ошибка записи до публикации — `profile_write_failed`
+(в том числе `reason=no_space`). При `profile_write_unconfirmed` проверьте
+наличие UUID до повтора. При `profile_revision_conflict` требуется новый
+предпросмотр. Сценарий не выполняет сетевую пробу и не включает профиль.
 
 ## Проверка сборки профиля из ссылки
 

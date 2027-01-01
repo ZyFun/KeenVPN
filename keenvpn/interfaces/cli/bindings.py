@@ -4,6 +4,8 @@ from dataclasses import dataclass
 
 from keenvpn.application.contract import ErrorDetail
 from keenvpn.application.draft_recovery import InspectDraftRecoveryHandler
+from keenvpn.application.profile_library import ProfileLibrary
+from keenvpn.application.profile_preparation import ConnectionProfileFactory
 from keenvpn.application.ports import (
     DraftSessionStore, GeoDatabaseSource, GeoDataSource, KeeneticHotspotRuntimeSource, KeeneticHotspotSettingsSource,
     KeeneticPolicySource, KeeneticRegistrationSource, ManagerMetadataStore, XKeenInitSource, XKeenListSource,
@@ -28,7 +30,7 @@ class MenuSources:
     выбранной сессии после подтверждения. Отдельный порт проверки Xray
     создаёт временную область и запускает изолированный config test
     при выборе проверки черновика. Запись возможна только при явно подключённом
-    сценарии применения.
+    сценарии применения или добавления профиля.
     """
 
     policies: KeeneticPolicySource | None = None
@@ -50,6 +52,10 @@ class MenuSources:
     """Хранилище, разрешённое для отмены; при подключении используется и для всех чтений черновика."""
     storage_error: ErrorDetail | None = None
     """Безопасная причина неподключённых хранилищ при неподтверждённом размещении DATA."""
+    profiles: ProfileLibrary | None = None
+    profile_factory: ConnectionProfileFactory | None = None
+    """Добавление разрешено только с отдельно подключённой фабрикой и закрытым вводом."""
+    profile_unavailable: UnavailableReason = UnavailableReason.PROFILE_READ_ONLY
     fingerprints: SourceFingerprintSource | None = None
     """Текущие отпечатки всех управляемых источников для проверки сохранённой сессии."""
     candidate_assets: CandidateAssetSource | None = None

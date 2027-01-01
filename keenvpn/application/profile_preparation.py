@@ -1,6 +1,7 @@
 """Сборка общего профиля в памяти без сохранения и изменения конфигурации."""
 
 from typing import NoReturn
+from uuid import uuid4
 
 from keenvpn.application.connections import link_rejection_detail
 from keenvpn.application.contract import ErrorCategory, ErrorDetail
@@ -54,12 +55,26 @@ class ConnectionProfileFactory:
     """Общая сборка через доверенный реестр, без ветвлений по протоколу.
 
     Приватный профиль предназначен только для внутреннего кода. Интерфейс
-    получает безопасное представление через сценарии application. ID и имя
-    назначаются явно; имя из URI не копируется в идентичность автоматически.
+    получает безопасное представление через сценарии application. Только
+    new_from_link создаёт идентичность, остальные методы сохраняют переданную.
     """
 
     def __init__(self, protocols: ProtocolRegistry) -> None:
         self._protocols = protocols
+
+    def new_from_link(self, link: SecretValue) -> ConnectionProfile:
+        """Назначить новый ID и взять имя из проверенных параметров только для новой записи."""
+        parsed = name = None
+        try:
+            module = self._protocols.by_uri(link.reveal())
+            profile_id = uuid4()
+            parsed = self.from_link(ProfileIdentity(profile_id, None, module.protocol), link)
+            name = getattr(parsed.parameters, "name", None) or f"Профиль {profile_id.hex[:8]}"
+            return self._wrap(ProfileIdentity(profile_id, name, module.protocol), parsed.parameters)
+        except Exception as error:
+            detail = _error_detail(error)
+        del link, parsed, name
+        _reject(detail)
 
     def from_parameters(
         self, identity: ProfileIdentity, parameters: ProfileParameters,

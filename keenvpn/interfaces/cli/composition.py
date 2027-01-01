@@ -3,9 +3,9 @@
 Единственный модуль интерфейса, которому разрешён импорт конкретных адаптеров.
 Сборка по умолчанию не подключает ни одного источника: пункты, сценарию
 которых нужен источник, показываются недоступными. Чтение роутера включается
-при запуске `vpn-menu --read-router`, `vpn-menu --apply-draft` или `vpn-setup`: подключаются источники файлов Xray,
+при запуске `vpn-menu` с флагом или `vpn-setup`: подключаются источники файлов Xray,
 XKeen и геобаз Entware, наблюдения процесса Xray и состояния Keenetic через
-локальный RCI. Черновик и метаданные подключаются только по подтверждённой
+локальный RCI. Черновик, метаданные и библиотека подключаются только по подтверждённой
 роли data; отказ подключения показывается без путей и UUID. Отмена требует явно
 подключённого порта удаления, которого нет в режиме чтения. Членство в наборах
 геобаз не подключается. Объяснение маршрута открывает запрос значения
@@ -25,6 +25,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from keenvpn.adapters.geo_category_files import GeoCategoryFiles
+from keenvpn.adapters.protocols import bundled_protocols
 from keenvpn.adapters.router_sources import (
     GeoCandidateFiles, GeoDatabaseFiles, KeeneticHotspotRuntimeRci, KeeneticHotspotSettingsRci, KeeneticPoliciesRci,
     KeeneticRegistrationsRci, XKeenInitFile, XKeenListFiles, XKeenSettingsFile, XrayConfigFiles, XrayProcessObserver,
@@ -35,6 +36,9 @@ from keenvpn.adapters.storage_placement_files import StoragePlacementFiles
 from keenvpn.application.contract import ErrorDetail, OperationIdFactory, new_operation_id
 from keenvpn.application.draft_recovery import InspectDraftRecoveryHandler
 from keenvpn.application.keenetic_state import InspectKeeneticStateHandler
+from keenvpn.application.ports import StoreReason
+from keenvpn.application.profile_library import LibraryFailure
+from keenvpn.application.profile_preparation import ConnectionProfileFactory
 from keenvpn.application.proxy_config import InspectProxyConfigHandler
 from keenvpn.application.saved_draft_apply import ApplySavedDraftHandler
 from keenvpn.interfaces.cli.bindings import MenuSources, SectionActions
@@ -59,19 +63,20 @@ def default_sources() -> MenuSources:
     return MenuSources()
 
 
-def router_sources(*, apply_draft: bool = False) -> MenuSources:
+def router_sources(*, apply_draft: bool = False, add_profile: bool = False) -> MenuSources:
     """Источники роутера. Запись подключается только для явно запрошенного режима.
 
     Подключаются файлы Entware, процесс Xray и локальный RCI.
     При сборке читается размещение DATA для подключения приватных файлов.
-    При отказе оба хранилища остаются неподключёнными с безопасной причиной.
+    При отказе хранилища остаются неподключёнными с безопасной причиной.
     Остальные источники читаются при выполнении сценария. Членство в наборах
     геобаз не подключается. При сборке записей, создания каталогов и импорта
     нет. Проверочный процесс запускается при проверке кандидата из 7 → 2 или 7 → 3
     либо исходных файлов перед возвратом из 2 → 5.
     """
     placement = StoragePlacementFiles()
-    stores = connect_router_manager_files(placement)
+    stores = (connect_router_manager_files(placement, add_profile=True) if add_profile
+              else connect_router_manager_files(placement))
     # Необязательные зависимости runner не должны ломать остальные пункты
     # меню. Проверки платформы и полномочий выполняет сам порт перед запуском.
     try:
@@ -85,12 +90,30 @@ def router_sources(*, apply_draft: bool = False) -> MenuSources:
         runtime=KeeneticHotspotRuntimeRci(), xray=XrayConfigFiles(), xkeen_settings=XKeenSettingsFile(),
         xkeen_init=XKeenInitFile(), xkeen_lists=XKeenListFiles(), geodata=GeoDatabaseFiles(),
         process=XrayProcessObserver(),
-        drafts=stores.drafts, metadata=stores.metadata, storage_error=stores.error,
+        drafts=stores.drafts, metadata=stores.metadata, storage_error=stores.error, profiles=stores.profiles,
         draft_inspection=None if stores.drafts is None else InspectDraftRecoveryHandler(
             stores.drafts.lock_for_inspection, stores.drafts,
         ),
         fingerprints=SourceFingerprints(), candidate_assets=GeoCandidateFiles(), installed_xray=tester,
     )
+    if stores.profiles is None:
+        sources = replace(sources, profile_unavailable=UnavailableReason.STORAGE_NOT_CONFIRMED)
+    if add_profile:
+        if stores.profiles is None:
+            return sources
+        problem = stores.profiles.write_error()
+        if problem is None:
+            return replace(sources, profile_factory=ConnectionProfileFactory(bundled_protocols()))
+        if problem.failure is LibraryFailure.ATOMIC_UNAVAILABLE:
+            reason = UnavailableReason.PROFILE_ATOMIC_UNAVAILABLE
+        elif problem.reason in (StoreReason.PERMISSIONS, StoreReason.OWNER, StoreReason.PERMISSION_DENIED,
+                                StoreReason.READ_ONLY):
+            reason = UnavailableReason.PROFILE_PERMISSIONS
+        elif problem.failure is LibraryFailure.UNSAFE:
+            reason = UnavailableReason.PROFILE_DIRECTORY_UNSAFE
+        else:
+            reason = UnavailableReason.STORAGE_NOT_CONFIRMED
+        return replace(sources, profile_unavailable=reason)
     if not apply_draft or stores.error is not None:
         return sources
     if tester is None or not tester.coordinator_available():
@@ -130,8 +153,8 @@ def _bindings(
         "Хранилища не подключены: " + sources.storage_error.message,
     ]
     header = status.bind_actions(bindings, proxy, sources, operation_ids, storage_notice)
+    connections.bind_actions(bindings, proxy, sources, operation_ids)
     if proxy is not None:
-        connections.bind_actions(bindings, proxy, operation_ids)
         routing.bind_actions(bindings, proxy, sources.metadata, sources.geo_match, operation_ids)
         failsafe.bind_actions(bindings, proxy)
     if keenetic is not None:

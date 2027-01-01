@@ -23,6 +23,7 @@ BOUND_SCENARIOS: Mapping[str, str] = {
     "status.summary": "inspect_status_summary",
     "status.quick_check": "quick_check",
     "connections.list": "inspect_connections",
+    "connections.add_link": "add_profile_link",
     "routing.list": "list_routing_rules",
     "routing.explain": "explain_route",
     "devices.list": "list_keenetic_devices",

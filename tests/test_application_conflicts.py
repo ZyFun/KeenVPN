@@ -19,7 +19,7 @@ from keenvpn.domain.source_baseline import BaselineSource, FingerprintState
 
 
 PRESENT, ABSENT, CHANGED, UNKNOWN = ConflictState
-DRAFT, METADATA, SOURCE = ConflictSubject
+DRAFT, METADATA, LIBRARY, SOURCE = ConflictSubject
 
 
 class OtherState(StrEnum):
@@ -147,13 +147,13 @@ class ErrorDetailConflictsTests(unittest.TestCase):
                     ErrorDetail(ErrorCategory.SOURCE_FAILED, "draft_revision_conflict", "Текст.", conflicts=conflicts)
 
     def test_every_object_appears_at_most_once(self):
-        # Черновик, метаданные, каждый известный источник и одна запись неизвестных источников.
+        # Три хранилища, каждый известный источник и одна запись неизвестных источников.
         conflicts = (
-            Conflict(DRAFT, PRESENT, CHANGED), Conflict(METADATA, PRESENT, UNKNOWN),
+            Conflict(DRAFT, PRESENT, CHANGED), Conflict(METADATA, PRESENT, UNKNOWN), Conflict(LIBRARY, PRESENT, UNKNOWN),
             *(Conflict(SOURCE, PRESENT, CHANGED, source) for source in BaselineSource),
             Conflict(SOURCE, UNKNOWN, UNKNOWN),
         )
-        self.assertEqual(len(error_with(*conflicts).to_dict()["conflicts"]), len(BaselineSource) + 3)
+        self.assertEqual(len(error_with(*conflicts).to_dict()["conflicts"]), len(BaselineSource) + 4)
 
     def test_conflict_carries_no_values_revisions_or_paths(self):
         error = error_with(Conflict(SOURCE, PRESENT, CHANGED, BaselineSource.XKEEN_SETTINGS))

@@ -24,6 +24,7 @@ from keenvpn.application.ports import (
     ConnectionLinkRejected, DraftSessionStoreError, DraftStoreFailure, LinkRejection, ManagerMetadataStoreError,
     MetadataStoreFailure,
 )
+from keenvpn.application.profile_library import LibraryError, LibraryFailure, library_error_detail
 from keenvpn.application.protocol_registry import RegistryErrorCode
 from keenvpn.application.protocol_support import registry_error_detail
 from keenvpn.application.routing import ExplainRoute, ExplainRouteHandler
@@ -52,6 +53,11 @@ EXPECTED_CATEGORY_STEPS = {
     ErrorCategory.INVALID_SOURCE_DATA: NextStepCode.INSPECT_SOURCE_DATA,
 }
 EXPECTED_CODE_STEPS = {
+    (ErrorCategory.SOURCE_FAILED, "profile_library_busy"): NextStepCode.RETRY_LATER,
+    (ErrorCategory.SOURCE_FAILED, "profile_revision_conflict"): NextStepCode.OPEN_VIEW,
+    (ErrorCategory.SOURCE_FAILED, "profile_write_unconfirmed"): NextStepCode.OPEN_VIEW,
+    (ErrorCategory.SOURCE_FAILED, "profile_library_unsafe"): NextStepCode.PRESERVE_FILE,
+    (ErrorCategory.INVALID_SOURCE_DATA, "invalid_profile_library"): NextStepCode.PRESERVE_FILE,
     (ErrorCategory.INVALID_REQUEST, "unsupported_contract_version"): NextStepCode.UPDATE_INTERFACE,
     (ErrorCategory.INVALID_REQUEST, "invalid_command"): None,
     (ErrorCategory.SOURCE_FAILED, "metadata_store_busy"): NextStepCode.RETRY_LATER,
@@ -151,6 +157,7 @@ LITERAL_PAIRS = sorted({
     ("invalid_source_data", "rule_binding_failed"),
     ("invalid_source_data", "rule_id_generation_failed"),
     ("unsupported", "draft_exists"),
+    ("unsupported", "profile_list_limit"),
     ("unsupported", "draft_mismatch"),
     ("unsupported", "draft_candidate_missing"),
     ("invalid_source_data", "draft_check_input_unavailable"),
@@ -277,6 +284,9 @@ def literal_pairs() -> set[tuple[ErrorCategory, str]]:
 def enum_pairs() -> set[tuple[ErrorCategory, str]]:
     """Пары, чьи коды сценарии берут из перечислений домена, реестра и парсера."""
     pairs: set[tuple[ErrorCategory, str]] = set()
+    for failure in LibraryFailure:
+        detail = library_error_detail(LibraryError(failure))
+        pairs.add((detail.category, detail.code))
     for code in RegistryErrorCode:
         detail = registry_error_detail(code)
         pairs.add((detail.category, detail.code))
@@ -558,7 +568,7 @@ class ContractVersionSnapshotTests(unittest.TestCase):
             list(Conflict(ConflictSubject.DRAFT, ConflictState.PRESENT, ConflictState.CHANGED).to_dict()),
             ["subject", "source", "expected", "found"],
         )
-        self.assertEqual([subject.value for subject in ConflictSubject], ["draft", "metadata", "source"])
+        self.assertEqual([subject.value for subject in ConflictSubject], ["draft", "metadata", "profile_library", "source"])
         self.assertEqual([state.value for state in ConflictState], ["present", "absent", "changed", "unknown"])
         self.assertEqual(
             [category.value for category in ErrorCategory],

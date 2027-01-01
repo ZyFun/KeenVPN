@@ -19,7 +19,7 @@ from typing import Protocol
 
 from keenvpn.interfaces.cli.menu import (
     REASON_MESSAGES, CardLevel, ConfirmationRequest, ExitNotice, InputLevel, ListLevel, MenuError, MenuList,
-    MenuNavigator, SelectionKind, ValueRequest,
+    MenuNavigator, SelectionKind, UnavailableReason, ValueRequest,
 )
 from keenvpn.interfaces.cli.search import MAX_QUERY_CHARS, MAX_QUERY_WORDS, is_number_like, parse_query
 
@@ -243,6 +243,8 @@ def _menu_step(
             navigator.open_list(result)
             return ["", *render_list(navigator)]
         if type(result) is ValueRequest:
+            if result.secret:
+                return [REASON_MESSAGES[UnavailableReason.SECRET_INPUT_REQUIRED], "", *render_menu(navigator)]
             navigator.open_input(selection.item.title, result)
             return ["", *render_input(navigator)]
         if type(result) in (ConfirmationRequest, ExitNotice):

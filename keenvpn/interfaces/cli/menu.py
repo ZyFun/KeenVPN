@@ -54,6 +54,11 @@ class UnavailableReason(StrEnum):
     DRAFT_APPLY_NOT_CONNECTED = "draft_apply_not_connected"
     DRAFT_APPLY_XRAY_UNAVAILABLE = "draft_apply_xray_unavailable"
     DRAFT_APPLY_PERMISSIONS = "draft_apply_permissions"
+    PROFILE_READ_ONLY = "profile_read_only"
+    PROFILE_PERMISSIONS = "profile_permissions"
+    PROFILE_ATOMIC_UNAVAILABLE = "profile_atomic_unavailable"
+    PROFILE_DIRECTORY_UNSAFE = "profile_directory_unsafe"
+    SECRET_INPUT_REQUIRED = "secret_input_required"
     INPUT_REQUIRED = "input_required"
     """Сценарий есть, но пункту нужен ввод значений, которого это меню не принимает."""
     NO_AVAILABLE_ACTIONS = "no_available_actions"
@@ -79,6 +84,15 @@ REASON_MESSAGES: Mapping[UnavailableReason, str] = MappingProxyType({
         "Хранилище черновика подключено только для чтения. Отмена не выполняется."
     ),
     UnavailableReason.DRAFT_APPLY_NOT_CONNECTED: "В этом режиме применение не выполняется.",
+    UnavailableReason.PROFILE_READ_ONLY: "Добавление не выполняется. Библиотека только для чтения, нужен --add-profile.",
+    UnavailableReason.PROFILE_PERMISSIONS: "Запись в библиотеку не выполняется. Проверьте права на DATA.",
+    UnavailableReason.PROFILE_ATOMIC_UNAVAILABLE: (
+        "Добавление не выполняется. Недоступно атомарное переименование без замены файла."
+    ),
+    UnavailableReason.PROFILE_DIRECTORY_UNSAFE: (
+        "Добавление не выполняется. Проверьте каталог библиотеки на DATA и отсутствие символических ссылок."
+    ),
+    UnavailableReason.SECRET_INPUT_REQUIRED: "Добавление не выполняется. Для закрытого ввода нужен интерактивный терминал.",
     UnavailableReason.DRAFT_APPLY_XRAY_UNAVAILABLE: (
         "Применение не выполняется: изолированный исполнитель проверки Xray недоступен на этой платформе или с текущими правами."
     ),
@@ -279,7 +293,7 @@ class MenuList:
         )
 
 
-ValueSubmit = Callable[[str], list[str]]
+ValueSubmit = Callable[[str], "list[str] | ConfirmationRequest"]
 """Приём введённой строки: выполняет сценарий и возвращает строки для вывода, ничего не печатает сам."""
 
 
@@ -293,6 +307,7 @@ class ValueRequest:
 
     prompt: tuple[str, ...]
     submit: ValueSubmit
+    secret: bool = False
 
     def __post_init__(self) -> None:
         _require(

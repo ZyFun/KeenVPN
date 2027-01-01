@@ -166,6 +166,11 @@ CATEGORY_NEXT_STEPS: Mapping[ErrorCategory, NextStepCode | None] = MappingProxyT
 """Шаг по умолчанию для каждой категории; `None` — безопасного шага нет. Таблица только для чтения."""
 
 CODE_NEXT_STEPS: Mapping[tuple[ErrorCategory, str], NextStepCode | None] = MappingProxyType({
+    (ErrorCategory.SOURCE_FAILED, "profile_library_busy"): NextStepCode.RETRY_LATER,
+    (ErrorCategory.SOURCE_FAILED, "profile_revision_conflict"): NextStepCode.OPEN_VIEW,
+    (ErrorCategory.SOURCE_FAILED, "profile_write_unconfirmed"): NextStepCode.OPEN_VIEW,
+    (ErrorCategory.SOURCE_FAILED, "profile_library_unsafe"): NextStepCode.PRESERVE_FILE,
+    (ErrorCategory.INVALID_SOURCE_DATA, "invalid_profile_library"): NextStepCode.PRESERVE_FILE,
     # Единственный отказ запроса, где у пользователя есть действие: сменить интерфейс.
     (ErrorCategory.INVALID_REQUEST, ErrorCode.UNSUPPORTED_CONTRACT_VERSION.value): NextStepCode.UPDATE_INTERFACE,
     (ErrorCategory.INVALID_REQUEST, ErrorCode.INVALID_COMMAND.value): None,
@@ -216,6 +221,7 @@ class ConflictSubject(StrEnum):
     """Сессия черновика: появилась, исчезла, другая или другой ревизии."""
     METADATA = "metadata"
     """Метаданные менеджера изменились после чтения."""
+    PROFILE_LIBRARY = "profile_library"
     SOURCE = "source"
     """Управляемый источник разошёлся с исходными отпечатками черновика."""
 
@@ -236,6 +242,7 @@ class ConflictState(StrEnum):
 CONFLICT_SUBJECT_LABELS: Mapping[ConflictSubject, str] = MappingProxyType({
     ConflictSubject.DRAFT: "черновик",
     ConflictSubject.METADATA: "метаданные менеджера",
+    ConflictSubject.PROFILE_LIBRARY: "библиотека профилей",
     ConflictSubject.SOURCE: "источник",
 })
 """Заранее заданная русская подпись объекта конфликта; интерфейсы только показывают её. Таблица только для чтения."""

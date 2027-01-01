@@ -33,6 +33,11 @@ _MARK = {
     UnavailableReason.DRAFT_APPLY_NOT_CONNECTED: "запись не подключена",
     UnavailableReason.DRAFT_APPLY_XRAY_UNAVAILABLE: "проверка Xray недоступна",
     UnavailableReason.DRAFT_APPLY_PERMISSIONS: "нет доступа на запись",
+    UnavailableReason.PROFILE_READ_ONLY: "только чтение, нужен --add-profile",
+    UnavailableReason.PROFILE_PERMISSIONS: "запись на DATA недоступна",
+    UnavailableReason.PROFILE_ATOMIC_UNAVAILABLE: "нет атомарной записи",
+    UnavailableReason.PROFILE_DIRECTORY_UNSAFE: "небезопасный каталог библиотеки",
+    UnavailableReason.SECRET_INPUT_REQUIRED: "нужен закрытый ввод",
     UnavailableReason.INPUT_REQUIRED: "нужен ввод",
     UnavailableReason.NO_AVAILABLE_ACTIONS: "нет доступных пунктов",
 }
@@ -230,6 +235,7 @@ class InteractiveMenu:
         self._technical_card = False
         self._text = ""
         self._overlong = False
+        self._invalid_secret = False
         self._notice = ""
         self._report: tuple[tuple[str, tuple[str, ...]], ...] = ()
         self._report_page = 0
@@ -271,6 +277,7 @@ class InteractiveMenu:
         self._digits = self._text = self._notice = ""
         self._invalid_number = False
         self._searching = self._overlong = False
+        self._invalid_secret = False
         self._scroll = 0
         self._list_offset = None
 
@@ -362,6 +369,8 @@ class InteractiveMenu:
                 self.finished = True
 
     def _edit(self, key: str) -> None:
+        level = self.navigator.current
+        secret = isinstance(level, InputLevel) and level.request.secret
         if key == "back":
             if self._searching:
                 self._reset_page()
@@ -373,7 +382,10 @@ class InteractiveMenu:
             value, overflow = self._text, self._overlong
             self._text = ""
             self._overlong = False
-            if overflow:
+            if self._invalid_secret:
+                self._invalid_secret = False
+                self._notice = "Недопустимый символ. Введите ссылку заново."
+            elif overflow:
                 self._notice = LINE_TOO_LONG
             elif self._searching:
                 query = parse_query(value.strip())
@@ -382,20 +394,25 @@ class InteractiveMenu:
                 else:
                     self.navigator.search(query, show_empty=True, brief=not self._detailed_list)
                     self._reset_page()
-            elif parse_choice(value) == 0:
+            elif parse_choice(value) == 0 or (secret and not value.strip()):
                 self._back()
             elif not value.strip():
                 self._notice = INPUT_HINT
             else:
-                level = self.navigator.current
                 self._back()
-                self._retry = level
-                self._show_report(level.title, level.request.submit(value), self._action_id)
+                result = level.request.submit(value)
+                if isinstance(result, ConfirmationRequest):
+                    self._question = result
+                else:
+                    self._retry = level
+                    self._show_report(level.title, result, self._action_id)
         elif len(key) == 1 and key.isprintable():
             if len(self._text) < MAX_INPUT_LENGTH and not self._overlong:
                 self._text += key
             else:
                 self._overlong = True
+        elif secret and key in ("tab", "invalid_input"):
+            self._invalid_secret = True
 
     def key(self, key: str) -> None:
         """Обработать клавишу или печатный символ; неподдерживаемая последовательность инертна."""
@@ -491,7 +508,7 @@ class InteractiveMenu:
                 self._detailed_list = not self._detailed_list
                 return
         if key != "enter":
-            if len(key) == 1 and key.isprintable():
+            if (len(key) == 1 and key.isprintable()) or (self._question and key in ("invalid_input", "tab")):
                 self._invalid_number = True
                 self._notice = "Ожидается номер. Backspace — очистить ввод."
             return
@@ -737,6 +754,8 @@ class InteractiveMenu:
                 footer += " · R повторить ввод"
         if isinstance(level, InputLevel) or self._searching:
             footer = f"Введено символов: {len(self._text)} · Enter подтвердить · Esc отменить"
+        if isinstance(level, InputLevel) and level.request.secret:
+            footer = "Ввод скрыт · Enter проверить · Esc отменить"
         if self._question:
             footer = "↑↓ просмотр · ответ + Enter · Esc отменить"
         messages = _cells([self._notice], width, "warning") if self._notice else []
@@ -786,10 +805,41 @@ class _Keys:
 
     def __init__(self, fd: int, encoding: str) -> None:
         self.fd = fd
-        self.decoder = codecs.getincrementaldecoder(encoding)(errors="ignore")
+        self.encoding = encoding
+        self.decoder = codecs.getincrementaldecoder(encoding)(errors="strict")
         self.pending = b""
 
-    def read(self) -> str | None:
+    def _paste(self) -> tuple[str, ...] | str:
+        """Дочитать bracketed paste целиком. Переносы строк никогда не становятся командами."""
+        end = b"\x1b[201~"
+        data = bytearray()
+        tail = bytearray()
+        limit = MAX_INPUT_LENGTH * 4 + len(end)
+        while not tail.endswith(end):
+            ch = os.read(self.fd, 1)
+            # Внутри вставки Ctrl+D — часть недопустимого текста. Хвост тоже нужно прочитать.
+            if not ch:
+                return "eof"
+            tail = tail[-(len(end)-1):] + ch
+            if len(data) <= limit:
+                data.extend(ch)
+        if len(data) > limit:
+            return "invalid_input"
+        try:
+            text = data[:-len(end)].decode(self.encoding)
+        except UnicodeDecodeError:
+            return "invalid_input"
+        return tuple(text) if text.isprintable() else "invalid_input"
+
+    def discard_tail(self, timeout: float) -> bool:
+        """Пропустить ранний ответ, сохраняя границы вставки и завершение ввода."""
+        while self.pending or select.select([self.fd], [], [], timeout)[0]:
+            if self.read() == "eof":
+                return False
+        self.decoder.reset()
+        return True
+
+    def read(self) -> str | tuple[str, ...] | None:
         if self.pending:
             data, self.pending = self.pending, b""
         else:
@@ -814,10 +864,16 @@ class _Keys:
                 if len(seq) < 16:
                     seq.extend(ch)
                 if 0x40 <= ch[0] <= 0x7e:
+                    if introducer == b"[" and seq == b"200~":
+                        return self._paste()
                     return {b"A":"up", b"B":"down", b"5~":"page_up", b"6~":"page_down",
                             b"H":"home", b"1~":"home", b"7~":"home"}.get(bytes(seq))
             return None
         if data in (b"\r", b"\n"):
+            if self.decoder.getstate()[0]:
+                self.decoder.reset()
+                self.pending = data
+                return "invalid_input"
             return "enter"
         if data == b"\t":
             return "tab"
@@ -825,8 +881,14 @@ class _Keys:
             return "backspace"
         if data == b"\x03":
             raise KeyboardInterrupt
-        text = self.decoder.decode(data)
-        return text if text and text.isprintable() else None
+        try:
+            text = self.decoder.decode(data)
+        except UnicodeDecodeError:
+            self.decoder.reset()
+            return "invalid_input"
+        if not text:
+            return None
+        return text if text.isprintable() else "invalid_input"
 
 
 def can_use_terminal(stdin: TextInput, stdout: TextOutput) -> bool:
@@ -852,7 +914,7 @@ def _terminal_session(fd, stdout, original, configured):
         raise SystemExit(128 + signum)
 
     def restore_screen():
-        stdout.write("\x1b[0m\x1b[?25h\x1b[?1049l")
+        stdout.write("\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l")
         stdout.flush()
 
     with ExitStack() as cleanup:
@@ -897,18 +959,52 @@ def run_interactive(
         previous = None
         geometry = None
         dirty = True
+        bracketed = False
+        first_preview = False
         while not session.finished:
             size = os.get_terminal_size(out_fd)
             if dirty or size != geometry:
                 frame = session.render(size.columns or 80, size.lines or 24, color)
                 if frame != previous or size != geometry:
-                    data = memoryview(("\x1b[H\x1b[2J" + frame).encode(getattr(stdout, "encoding", None) or "utf-8", "replace"))
+                    level = session.navigator.current
+                    protect = (isinstance(level, InputLevel) and level.request.secret) or (
+                        bracketed and session._question is not None
+                    )
+                    mode = ""
+                    if protect != bracketed:
+                        mode = "\x1b[?2004h" if protect else "\x1b[?2004l"
+                        bracketed = protect
+                    data = memoryview((mode + "\x1b[H\x1b[2J" + frame).encode(
+                        getattr(stdout, "encoding", None) or "utf-8", "replace"))
                     while data:
                         data = data[os.write(out_fd, data):]
+                    if first_preview:
+                        first_preview = False
+                        termios.tcdrain(out_fd)
+                        if not keys.discard_tail(0):
+                            session.key("eof")
+                            break
                 previous, geometry, dirty = frame, size, False
             event = keys.read()
+            if isinstance(event, tuple):
+                if isinstance(session.navigator.current, InputLevel) or session._searching:
+                    for char in event:
+                        session.key(char)
+                    dirty = True
+                    continue
+                event = "invalid_input"
             if event is not None:
+                level = session.navigator.current
                 session.key(event)
+                if isinstance(level, InputLevel) and level.request.secret:
+                    if event == "enter" and session._question:
+                        # Для терминала без разметки вставок отделяем хвост до показа вопроса.
+                        first_preview = True
+                        if not keys.discard_tail(0.09):
+                            session.key("eof")
+                    elif len(event) == 1 or event == "backspace":
+                        # Ни содержимое, ни длина скрытой строки не меняют кадр.
+                        continue
                 dirty = True
     for line in session.exit_lines:
         stdout.write(_safe(line) + "\n")

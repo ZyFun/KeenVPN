@@ -1,16 +1,16 @@
 """Один приватный файл менеджера в явно заданном собственном каталоге.
 
-Общая механика хранилищ метаданных и черновика. Каталог задаёт вызывающий
+Общая механика хранилищ метаданных, черновика и профилей. Каталог задаёт вызывающий
 код: значение по умолчанию не выбирается, а при недоступности не
 используются другой каталог, `/opt` или RAM. Родитель каталога должен
 существовать; ни один компонент пути не может быть символической ссылкой.
 Собственный каталог создаётся при первой записи с правами 700, файл
 записывается с правами 600: временный файл в том же каталоге, fsync файла,
-переименование поверх прежнего и fsync каталога. Запись и удаление требуют
+переименование и fsync каталога. Запись и удаление требуют
 ожидаемой ревизии и выполняются под эксклюзивной блокировкой каталога;
 конфликт возвращается отказом без изменения файла. Каталоги конфигураций
-Xray и XKeen и каталог init для хранилищ запрещены. Идентичность раздела
-по UUID и свободное место заранее не проверяются.
+Xray и XKeen и каталог init для хранилищ запрещены. Проверки размещения
+и свободного места зависят от конкретного адаптера.
 """
 
 from collections.abc import Callable, Iterator, Mapping
@@ -94,6 +94,8 @@ class PrivateFileStore[StoredT: StoredFile]:
     error_type: ClassVar[type[Exception]]
     failures: ClassVar[Mapping[StoreFailure, StrEnum]]
     revision_of: ClassVar[Callable[[bytes], str]]
+    require_new_directory: ClassVar[bool] = False
+    temporary_access: ClassVar[int] = os.O_WRONLY
 
     def __init__(self, directory: str, *, protected_directories: tuple[str, ...] = PROTECTED_DIRECTORIES) -> None:
         self._directory = directory
@@ -222,17 +224,22 @@ class PrivateFileStore[StoredT: StoredFile]:
                 yield None
                 return
             try:
-                self._lock(directory)
-                owner_pid = os.getpid()
-                try:
+                with self._hold_lock(directory):
                     yield directory
-                finally:
-                    # После fork дескриптор может остаться открыт у потомка.
-                    # Блокировку снимает тот процесс, который её получил.
-                    if os.getpid() == owner_pid:
-                        fcntl.flock(directory, fcntl.LOCK_UN)
             finally:
                 os.close(directory)
+
+    @contextmanager
+    def _hold_lock(self, directory: int) -> Iterator[None]:
+        self._lock(directory)
+        owner_pid = os.getpid()
+        try:
+            yield
+        finally:
+            # После fork дескриптор может остаться открыт у потомка.
+            # Блокировку снимает тот процесс, который её получил.
+            if os.getpid() == owner_pid:
+                fcntl.flock(directory, fcntl.LOCK_UN)
 
     def _lock(self, directory: int) -> None:
         try:
@@ -249,7 +256,8 @@ class PrivateFileStore[StoredT: StoredFile]:
                 os.mkdir(name, _DIRECTORY_MODE, dir_fd=parent)
                 created = True
             except FileExistsError:
-                pass
+                if self.require_new_directory:
+                    self._raise(StoreFailure.CONFLICT)
             except OSError as error:
                 self._raise(StoreFailure.WRITE_FAILED, _write_reason(error))
         try:
@@ -282,6 +290,14 @@ class PrivateFileStore[StoredT: StoredFile]:
             return descriptor
         self._raise(StoreFailure.WRITE_FAILED if created else StoreFailure.UNAVAILABLE, reason)
 
+    def _check_record(self, info: os.stat_result) -> None:
+        if not stat.S_ISREG(info.st_mode):
+            self._raise(StoreFailure.UNSAFE, StoreReason.NOT_REGULAR_FILE)
+        if info.st_uid != os.geteuid():
+            self._raise(StoreFailure.UNSAFE, StoreReason.OWNER)
+        if stat.S_IMODE(info.st_mode) != _FILE_MODE:
+            self._raise(StoreFailure.UNSAFE, StoreReason.PERMISSIONS)
+
     def _read(self, directory: int) -> StoredT | None:
         try:
             descriptor = os.open(self.file_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
@@ -291,13 +307,7 @@ class PrivateFileStore[StoredT: StoredFile]:
             self._open_failed(directory, self.file_name, error, directory=False)
         chunks = []
         try:
-            info = os.fstat(descriptor)
-            if not stat.S_ISREG(info.st_mode):
-                self._raise(StoreFailure.UNSAFE, StoreReason.NOT_REGULAR_FILE)
-            if info.st_uid != os.geteuid():
-                self._raise(StoreFailure.UNSAFE, StoreReason.OWNER)
-            if stat.S_IMODE(info.st_mode) != _FILE_MODE:
-                self._raise(StoreFailure.UNSAFE, StoreReason.PERMISSIONS)
+            self._check_record(os.fstat(descriptor))
             size = 0
             # Не больше предела плюс один байт: этого достаточно, чтобы отклонить большой файл.
             while size <= self.max_size:
@@ -430,7 +440,7 @@ class PrivateFileStore[StoredT: StoredFile]:
         reason = None
         try:
             descriptor = os.open(
-                name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, _FILE_MODE, dir_fd=directory,
+                name, self.temporary_access | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, _FILE_MODE, dir_fd=directory,
             )
             created = True
             os.fchmod(descriptor, _FILE_MODE)
@@ -441,18 +451,20 @@ class PrivateFileStore[StoredT: StoredFile]:
             # во время записи временного файла, ловит повторное сравнение; остаётся только
             # промежуток между этим чтением и переименованием.
             self._check_revision(directory, expected_revision)
-            os.replace(name, self.file_name, src_dir_fd=directory, dst_dir_fd=directory)
+            self._publish(directory, name, descriptor, content)
             created = False
         except BaseException as error:
             # Прежний файл не тронут, пока переименование не выполнено.
+            if created:
+                try:
+                    current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                    if os.path.samestat(current, os.fstat(descriptor)):
+                        os.unlink(name, dir_fd=directory)
+                except OSError:
+                    pass
             if descriptor is not None:
                 try:
                     os.close(descriptor)
-                except OSError:
-                    pass
-            if created:
-                try:
-                    os.unlink(name, dir_fd=directory)
                 except OSError:
                     pass
             if not isinstance(error, OSError):
@@ -474,6 +486,10 @@ class PrivateFileStore[StoredT: StoredFile]:
                 os.close(descriptor)
             except OSError:
                 self._raise(StoreFailure.WRITE_UNCONFIRMED, StoreReason.IO_ERROR)
+
+    def _publish(self, directory: int, temporary: str, descriptor: int, content: bytes) -> None:
+        """Подменить сверенный файл. Хранилище только для добавления запрещает замену."""
+        os.replace(temporary, self.file_name, src_dir_fd=directory, dst_dir_fd=directory)
 
     def _unlink(self, directory: int, expected_revision: str) -> None:
         """Удалить сверенный файл и закрепить удаление fsync каталога.

@@ -2,19 +2,21 @@
 
 Функции возвращают код завершения; потоки и аргументы процесса передаёт
 тонкий скрипт. `vpn-menu` принимает `--read-router` для чтения или
-`--apply-draft` для применения с подтверждением; `vpn-setup` аргументов не принимает.
+`--apply-draft` для применения с подтверждением, `--add-profile` для добавления
+в библиотеку. `vpn-setup` аргументов не принимает.
 Неверные аргументы не повторяются в сообщении. Прерывание и непредвиденная
 ошибка завершаются фиксированным текстом без traceback: в нём могли бы
 оказаться пути и содержимое источников.
 """
 
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 import os
 
 from keenvpn.interfaces.cli.composition import (
     MenuAssembly, assemble_main_menu, assemble_setup_menu, default_sources, router_sources,
 )
-from keenvpn.interfaces.cli.menu import MenuNavigator
+from keenvpn.interfaces.cli.menu import MenuNavigator, UnavailableReason
 from keenvpn.interfaces.cli.terminal import TextInput, TextOutput, run_menu
 
 
@@ -33,13 +35,14 @@ READ_ROUTER_FLAG = "--read-router"
 источники чтения роутера без аргументов.
 """
 APPLY_DRAFT_FLAG = "--apply-draft"
+ADD_PROFILE_FLAG = "--add-profile"
 
 Assembler = Callable[[], MenuAssembly]
 
 
-def _run(assemble: Assembler, stdin: TextInput, stdout: TextOutput, stderr: TextOutput, *, interactive: bool = False) -> int:
+def _run(assemble: Assembler, stdin: TextInput, stdout: TextOutput, stderr: TextOutput, *,
+         interactive: bool = False, assemble_tty: Assembler | None = None) -> int:
     try:
-        assembly = assemble()
         runner = run_menu
         if (interactive and os.environ.get("TERM", "dumb") not in ("", "dumb")
                 and getattr(stdin, "isatty", lambda: False)() and getattr(stdout, "isatty", lambda: False)()):
@@ -50,6 +53,7 @@ def _run(assemble: Assembler, stdin: TextInput, stdout: TextOutput, stderr: Text
             else:
                 if can_use_terminal(stdin, stdout):
                     runner = run_interactive
+        assembly = assemble_tty() if runner is not run_menu and assemble_tty else assemble()
         return runner(
             MenuNavigator(assembly.menu), assembly.actions, stdin, stdout, assembly.header, assembly.exit_check,
         )
@@ -69,12 +73,22 @@ def vpn_menu(argv: Sequence[str], stdin: TextInput, stdout: TextOutput, stderr: 
         sources = router_sources
     elif arguments == (APPLY_DRAFT_FLAG,):
         sources = lambda: router_sources(apply_draft=True)
+    elif arguments == (ADD_PROFILE_FLAG,):
+        sources = lambda: router_sources(add_profile=True)
     elif not arguments:
         sources = default_sources
     else:
-        stderr.write(f"vpn-menu принимает один из флагов {READ_ROUTER_FLAG} или {APPLY_DRAFT_FLAG}.\n")
+        stderr.write(f"vpn-menu принимает один из флагов {READ_ROUTER_FLAG}, {APPLY_DRAFT_FLAG} или {ADD_PROFILE_FLAG}.\n")
         return EXIT_USAGE
-    return _run(lambda: assemble_main_menu(sources()), stdin, stdout, stderr, interactive=True)
+
+    def assemble_lines() -> MenuAssembly:
+        connected = sources()
+        if connected.profile_factory is not None:
+            connected = replace(connected, profile_factory=None, profile_unavailable=UnavailableReason.SECRET_INPUT_REQUIRED)
+        return assemble_main_menu(connected)
+
+    return _run(assemble_lines, stdin, stdout, stderr, interactive=True,
+                assemble_tty=lambda: assemble_main_menu(sources()))
 
 
 def vpn_setup(argv: Sequence[str], stdin: TextInput, stdout: TextOutput, stderr: TextOutput) -> int:

@@ -18,6 +18,7 @@ from keenvpn.adapters.draft_session_files import DraftSessionFiles
 from keenvpn.adapters.entware_files import walk_directory
 from keenvpn.adapters.manager_metadata_files import ManagerMetadataFiles
 from keenvpn.adapters.private_files import PROTECTED_DIRECTORIES, StoreFailure
+from keenvpn.adapters.profile_library_files import PROFILE_DIRECTORY, ProfileLibraryFiles
 from keenvpn.adapters.xray_configs import XRAY_CONFIG_DIRECTORY
 from keenvpn.application.contract import ErrorCategory, ErrorDetail
 from keenvpn.application.draft_journal import PendingJournal
@@ -37,7 +38,7 @@ def _unavailable(code: str, message: str) -> ErrorDetail:
     return ErrorDetail(ErrorCategory.SOURCE_FAILED, code, message)
 
 
-def _data_role(source: StoragePlacementSource) -> RoleLocation | ErrorDetail:
+def _data_role(source: StoragePlacementSource, *, profiles: bool = False) -> RoleLocation | ErrorDetail:
     placement = read_storage_placement(source)
     if isinstance(placement, ErrorDetail):
         return placement
@@ -48,6 +49,13 @@ def _data_role(source: StoragePlacementSource) -> RoleLocation | ErrorDetail:
         return _unavailable(
             "data_placement_unverified", "Размещение роли data не подтверждено или неоднозначно.",
         )
+    if profiles:
+        target = f"{role.path.value}/{PROFILE_DIRECTORY}"
+        for other in (placement.roles.history, placement.roles.backups):
+            if other.path is not None and other.path.known:
+                path = other.path.value
+                if target == path or target.startswith(path + "/") or path.startswith(target + "/"):
+                    return _unavailable("profile_directory_unsafe", "Библиотека пересекается с историей или копиями.")
     return role
 
 
@@ -57,8 +65,8 @@ class _PlacementGuard:
     def __init__(self, source: StoragePlacementSource, role: RoleLocation) -> None:
         self._source, self._role = source, role
 
-    def check(self) -> StoreReason | None:
-        role = _data_role(self._source)
+    def check(self, *, profiles: bool = False) -> StoreReason | None:
+        role = _data_role(self._source, profiles=True) if profiles else _data_role(self._source)
         if isinstance(role, ErrorDetail):
             return StoreReason.IO_ERROR
         if role.storage_id.value != self._role.storage_id.value or role.path.value != self._role.path.value:
@@ -153,14 +161,17 @@ class RouterManagerFiles:
     drafts: RouterDraftSessionFiles | None = None
     metadata: RouterManagerMetadataFiles | None = None
     error: ErrorDetail | None = None
+    profiles: ProfileLibraryFiles | None = None
 
 
-def connect_router_manager_files(source: StoragePlacementSource, *, root: str = "/") -> RouterManagerFiles:
+def connect_router_manager_files(
+    source: StoragePlacementSource, *, root: str = "/", add_profile: bool = False,
+) -> RouterManagerFiles:
     """Выбрать собственные каталоги по DATA, не читая и не создавая их.
 
     `root` — только подмена корня файлов в локальных тестах. Проверки прав,
     владельца, ссылок и формата выполняют прежние файловые хранилища при чтении.
-    Неподтверждённое размещение оставляет оба хранилища неподключёнными.
+    Неподтверждённое размещение оставляет хранилища неподключёнными.
     """
     if root != "/" and not valid_storage_path(root):
         raise ValueError("Неверный корень источников хранилищ.")
@@ -177,10 +188,19 @@ def connect_router_manager_files(source: StoragePlacementSource, *, root: str = 
     prefix = "" if root == "/" else root
     guard = _PlacementGuard(source, role)
     protected = tuple(prefix + item for item in PROTECTED_DIRECTORIES)
-    return RouterManagerFiles(
-        RouterDraftSessionFiles(prefix + paths[0], guard, protected),
-        RouterManagerMetadataFiles(prefix + paths[1], guard, protected),
-    )
+    drafts = RouterDraftSessionFiles(prefix + paths[0], guard, protected)
+    metadata = RouterManagerMetadataFiles(prefix + paths[1], guard, protected)
+    data = prefix + role.path.value
+    try:
+        with walk_directory(data, _unavailable_directory) as directory:
+            info = os.fstat(directory)
+        profiles = ProfileLibraryFiles(
+            f"{data}/{PROFILE_DIRECTORY}", (info.st_dev, info.st_ino),
+            lambda: guard.check(profiles=True), drafts.lock_for_inspection if add_profile else None,
+        )
+    except OSError:
+        profiles = None
+    return RouterManagerFiles(drafts, metadata, profiles=profiles)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -210,11 +230,12 @@ class RouterDraftApplyPorts:
         return None
 
 
-def _writable_directory(path: str) -> tuple[int, int]:
-    def unavailable(_failure):
-        raise OSError("Каталог не подтверждён.")
+def _unavailable_directory(_failure):
+    raise OSError("Каталог не подтверждён.")
 
-    with walk_directory(path, unavailable) as directory:
+
+def _writable_directory(path: str) -> tuple[int, int]:
+    with walk_directory(path, _unavailable_directory) as directory:
         if not os.access(".", os.W_OK | os.X_OK, dir_fd=directory):
             raise OSError("Нет прав записи в каталог.")
         info = os.fstat(directory)

@@ -76,6 +76,14 @@ class DraftSessionFiles(_DraftFile):
 
     file_name = DRAFT_FILE_NAME
 
+    def _open_directory(self, parent: int, name: str, *, create: bool, sync_parent: bool = False) -> int | None:
+        if not create:
+            return super()._open_directory(parent, name, create=False, sync_parent=sync_parent)
+        # Пока самого каталога нет, с добавлением профиля нас координирует DATA.
+        # После mkdir обе операции берут блокировку уже видимого каталога сессии.
+        with self._hold_lock(parent):
+            return super()._open_directory(parent, name, create=True, sync_parent=sync_parent)
+
     @contextmanager
     def lock_for_apply(self) -> Iterator[LockedDraftSession | None]:
         """Взять блокировку существующего каталога без создания файлов и каталогов."""

@@ -11,7 +11,8 @@ from keenvpn.domain.connection import SecretValue, TrojanConnection
 
 MAX_URI_LENGTH = 16_384
 _PARAMETERS = frozenset({"security", "type", "sni", "host", "path", "fp"})
-_ENDPOINT = re.compile(r"(?P<server>\[[^\]]+\]|[^:/?#@\s\\\[\]]+):(?P<port>[^:/?#@\s\\\[\]]*)")
+_HOST = re.compile(r"[^:/?#@\s\\\[\]]+")
+_ENDPOINT = re.compile(r"(?P<server>\[[^\]]+\]|" + _HOST.pattern + r"):(?P<port>[^:/?#@\s\\\[\]]*)")
 _PORT = re.compile(r"[0-9]{1,5}")
 _BAD_ESCAPE = re.compile(r"%(?![0-9a-fA-F]{2})")
 
@@ -70,6 +71,21 @@ class TrojanURIError(ValueError):
             "code": self.code.value,
             "reason": self.reason.value if self.reason is not None else None,
         }
+
+
+def valid_trojan_server(server: str) -> bool:
+    """Проверить адрес после снятия скобок IPv6 по тем же ограничениям, что в URI."""
+    if not server or _BAD_ESCAPE.search(server) or any(ord(ch) < 32 or ord(ch) == 127 for ch in server):
+        return False
+    if ":" not in server:
+        return _HOST.fullmatch(server) is not None
+    if "%" in server:
+        return False
+    try:
+        IPv6Address(server)
+    except ValueError:
+        return False
+    return True
 
 
 def _decode(value: str) -> str:
@@ -163,12 +179,10 @@ def _parse(uri: str) -> TrojanConnection:
     server = match["server"]
     if server.startswith("["):
         server = server[1:-1]
-        if "%" in server:
+        if ":" not in server:
             raise TrojanURIError(TrojanURIErrorCode.INVALID_URI, reason=TrojanURIErrorReason.INVALID_ENDPOINT)
-        try:
-            IPv6Address(server)
-        except ValueError:
-            raise TrojanURIError(TrojanURIErrorCode.INVALID_URI, reason=TrojanURIErrorReason.INVALID_ENDPOINT) from None
+    if not valid_trojan_server(server):
+        raise TrojanURIError(TrojanURIErrorCode.INVALID_URI, reason=TrojanURIErrorReason.INVALID_ENDPOINT)
     if not _PORT.fullmatch(match["port"]):
         raise TrojanURIError(TrojanURIErrorCode.INVALID_URI, reason=TrojanURIErrorReason.INVALID_PORT)
     port = int(match["port"])

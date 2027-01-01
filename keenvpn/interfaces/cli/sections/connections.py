@@ -1,19 +1,26 @@
 """Список VPN-подключений и их карточки."""
 
+from dataclasses import replace
+
 from keenvpn.application.contract import OperationIdFactory
+from keenvpn.application.profile_library import ProfileLibraryHandler
+from keenvpn.application.profiles import ConnectionProfileView
 from keenvpn.application.proxy_config import InspectProxyConfigHandler
 from keenvpn.application.proxy_connections import (
     BalancerConnectionView, ConnectionsView, InspectConnections, InspectConnectionsHandler,
     OutboundConnectionView,
 )
-from keenvpn.interfaces.cli.bindings import SectionActions
-from keenvpn.interfaces.cli.menu import ListEntry, MAX_ITEM_NUMBER, MenuList
+from keenvpn.interfaces.cli.bindings import MenuSources, SectionActions
+from keenvpn.interfaces.cli.menu import (
+    ConfirmationRequest, ListEntry, MAX_ITEM_NUMBER, MenuList, UnavailableReason, ValueRequest,
+)
 from keenvpn.interfaces.cli.presentation import (
-    INDENT, xray_position, count, HIDDEN, identifier, known_value, present_result,
+    INDENT, xray_position, count, HIDDEN, identifier, known_value, present_error, present_result,
 )
 
 ACTION_CAPTIONS = {
-    "connections.list": "Выходы и балансировщики из конфигурации Xray. Доступны поиск и карточки.",
+    "connections.list": "Библиотека DATA и конфигурация Xray. Доступны поиск и карточки.",
+    "connections.add_link": "Закрытый ввод и проверка ссылки. Сохранение в библиотеку без включения.",
 }
 
 
@@ -101,7 +108,7 @@ def _connection_entry(number: int, item: OutboundConnectionView | BalancerConnec
     return ListEntry(number, _connection_label(item), _connection_card(item), brief=brief, preview=preview)
 
 
-def present_connections(view: ConnectionsView) -> MenuList:
+def present_connections(view: ConnectionsView, *, reserved_profiles: int = 0) -> MenuList:
     """Показать outbound и балансировщики списком: номер — позиция в списке сценария, начиная с 1.
 
     Строка списка и карточка собраны из одних отфильтрованных значений;
@@ -121,8 +128,8 @@ def present_connections(view: ConnectionsView) -> MenuList:
     ]
     summary = [f"Выходов: {count(view.outbound_count)} · Балансировщиков: {count(view.balancer_count)}",
                "Доступность по сети не проверялась."]
-    items = view.connections[:MAX_ITEM_NUMBER]
-    if len(view.connections) > MAX_ITEM_NUMBER:
+    items = view.connections[:max(0, MAX_ITEM_NUMBER - reserved_profiles)]
+    if not reserved_profiles and len(view.connections) > MAX_ITEM_NUMBER:
         header.append(f"Подключений больше {MAX_ITEM_NUMBER}: в списке первые {MAX_ITEM_NUMBER}, остальные не показываются.")
         summary.append(header[-1])
     entries = tuple(_connection_entry(number, item) for number, item in enumerate(items, start=1))
@@ -130,7 +137,94 @@ def present_connections(view: ConnectionsView) -> MenuList:
                     summary=tuple(summary), split_preview=False)
 
 
-def bind_actions(bindings: SectionActions, proxy: InspectProxyConfigHandler, operation_ids: OperationIdFactory) -> None:
-    """Подключить просмотр подключений из действующей конфигурации."""
-    connections = InspectConnectionsHandler(proxy, operation_ids=operation_ids)
-    bindings["connections.list"] = lambda: present_result(connections.execute(InspectConnections()), present_connections)
+def _profile_entry(number: int, profile: ConnectionProfileView) -> ListEntry:
+    uid, protocol = identifier(profile.profile_id), identifier(profile.protocol)
+    brief = f"Библиотека · {protocol} · {uid}"
+    card = (
+        "Библиотека DATA · сохранённый профиль", f"UUID: {uid}",
+        f"Протокол: {protocol} · версия: {count(profile.format_version)}",
+        f"Имя и параметры: {HIDDEN}", "Привязки к Xray нет.",
+        "Фактический выбор контроллера неизвестен.",
+    )
+    preview = (card[0], card[1], f"Протокол: {protocol}", *card[-2:])
+    return ListEntry(number, brief + " · без привязки к Xray", card, brief=brief, preview=preview)
+
+
+def _list(connections: InspectConnectionsHandler | None, profiles: ProfileLibraryHandler | None,
+          *, missing_data: bool) -> MenuList | list[str]:
+    xray = connections.execute(InspectConnections()) if connections else None
+    if profiles is None:
+        result = present_result(xray, present_connections)
+        if missing_data and isinstance(result, MenuList):
+            notice = "Библиотека недоступна. Проверьте размещение DATA."
+            return replace(result, header=(*result.header, notice), summary=(*result.summary, notice))
+        return result
+    library = profiles.inspect()
+    items = library.data.profiles if library.succeeded else ()
+    total_xray = None
+    if xray is not None and xray.succeeded:
+        total_xray = len(xray.data.connections)
+        listing = present_connections(xray.data, reserved_profiles=len(items))
+    else:
+        notice = ("Источники Xray не подключены.",) if xray is None else tuple(present_error(xray.error))
+        listing = MenuList(CONNECTIONS_LIST_TITLE, CONNECTIONS_ITEM_NAME, notice, (),
+                           summary=("Конфигурация Xray недоступна.",), split_preview=False)
+    if not library.succeeded:
+        return replace(listing, header=(*listing.header, *present_error(library.error)),
+                       summary=(*listing.summary, "Библиотека недоступна. Подробности — i."))
+    summary = (f"Профилей в библиотеке: {len(items)} · Выбор контроллера неизвестен.",)
+    entries = listing.entries
+    saved = tuple(_profile_entry(n, item) for n, item in enumerate(items[:MAX_ITEM_NUMBER], len(entries) + 1))
+    if items and (len(saved) < len(items) or (total_xray is not None and len(entries) < total_xray)):
+        shown = f"Показано из Xray: {len(entries)} из {total_xray}. " if total_xray is not None else ""
+        summary += (f"{shown}Из библиотеки: {len(saved)} из {len(items)}.",)
+    return replace(listing, entries=entries + saved, header=(*listing.header, *summary),
+                   summary=(*listing.summary, *summary))
+
+
+def _add_link(sources: MenuSources, operation_ids: OperationIdFactory) -> ValueRequest:
+    handler = ProfileLibraryHandler(sources.profiles, sources.profile_factory, operation_ids=operation_ids,
+                                    max_profiles=MAX_ITEM_NUMBER)
+
+    def submit(value: str) -> list[str] | ConfirmationRequest:
+        result = handler.prepare(value)
+        if not result.succeeded:
+            return present_error(result.error)
+        preview = result.data
+        uid = identifier(preview.profile.profile_id)
+
+        def accept() -> list[str]:
+            saved = handler.confirm(preview, confirmed=True)
+            if not saved.succeeded:
+                return [f"UUID: {uid}", *present_error(saved.error)]
+            return ["Профиль сохранён без включения.", f"UUID: {uid}", "Откройте 3 → 1 для просмотра."]
+
+        return ConfirmationRequest((
+            "Ссылка проверена · Trojan TLS/WebSocket",
+            f"UUID: {uid}", f"Имя, адрес, пароль и параметры: {HIDDEN}",
+            f"+ Библиотека DATA: {preview.before} → {preview.before + 1} профилей",
+            "Xray, группа, выбранный выход и службы не изменятся.",
+            "Сетевая проверка не выполнялась.",
+            "Сохранить без включения в проверенной ревизии?",
+            "1, 0 или пустой ответ — отмена · 2 — сохранить",
+        ), accept)
+
+    return ValueRequest(("Введите ссылку Trojan TLS/WebSocket. Ввод скрыт.",
+                         "0 или пустая строка — отмена."), submit, secret=True)
+
+
+def bind_actions(bindings: SectionActions, proxy: InspectProxyConfigHandler | None,
+                 sources: MenuSources, operation_ids: OperationIdFactory) -> None:
+    """Чтение библиотеки и Xray независимо. Только явный режим разрешает добавление."""
+    connections = InspectConnectionsHandler(proxy, operation_ids=operation_ids) if proxy else None
+    profiles = ProfileLibraryHandler(sources.profiles, operation_ids=operation_ids) if sources.profiles else None
+    missing_data = sources.storage_error is not None or sources.profile_unavailable is UnavailableReason.STORAGE_NOT_CONFIRMED
+    if connections or profiles:
+        bindings["connections.list"] = lambda: _list(connections, profiles, missing_data=missing_data)
+    if missing_data:
+        bindings["connections.add_link"] = UnavailableReason.STORAGE_NOT_CONFIRMED
+    elif profiles is not None:
+        if sources.profile_factory is None:
+            bindings["connections.add_link"] = sources.profile_unavailable
+        else:
+            bindings["connections.add_link"] = lambda: _add_link(sources, operation_ids)

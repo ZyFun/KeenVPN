@@ -24,6 +24,8 @@ from keenvpn.application.contract import ErrorCategory, ErrorDetail
 from keenvpn.application.draft_journal import PendingJournal
 from keenvpn.application.manager_metadata import read_storage_placement
 from keenvpn.application.ports import LockedDraftSession, StoragePlacementSource, StoreReason
+from keenvpn.application.profile_library import LibraryError, LibraryFailure
+from keenvpn.domain.config_document import parse_strict_json_object
 from keenvpn.domain.manager_metadata import RoleLocation, ValueState, valid_storage_path
 
 
@@ -91,7 +93,7 @@ class _PlacedReadOnly:
             self._raise(StoreFailure.UNAVAILABLE, reason)
         return stored
 
-    def _write_file(self, content, expected_revision):
+    def _write_file(self, content, expected_revision, *, before_publish=None):
         self._raise(StoreFailure.UNAVAILABLE, StoreReason.READ_ONLY)
 
     def _remove_file(self, expected_revision):
@@ -113,6 +115,21 @@ class RouterDraftSessionFiles(_PlacedReadOnly, DraftSessionFiles):
             yield self if directory is not None else None
             if directory is not None:
                 self._check_identity(directory)
+
+    @contextmanager
+    def lock_for_profile_addition(self) -> Iterator[None]:
+        """Не менять ревизию библиотеки, пока она нужна прерванному переключению."""
+        with self.lock_for_inspection():
+            try:
+                pending = self.inspect_pending()
+                blocked = pending is not None and "profile_switch" in parse_strict_json_object(
+                    pending.content.decode("ascii"), comments=False,
+                )
+            except Exception:
+                raise LibraryError(LibraryFailure.RECOVERY_PENDING) from None
+            if blocked:
+                raise LibraryError(LibraryFailure.RECOVERY_PENDING)
+            yield
 
     def inspect_pending(self) -> PendingJournal | None:
         """Проверить журнал по соседству с сессией, в том числе на DATA без записи."""
@@ -196,7 +213,7 @@ def connect_router_manager_files(
             info = os.fstat(directory)
         profiles = ProfileLibraryFiles(
             f"{data}/{PROFILE_DIRECTORY}", (info.st_dev, info.st_ino),
-            lambda: guard.check(profiles=True), drafts.lock_for_inspection if add_profile else None,
+            lambda: guard.check(profiles=True), drafts.lock_for_profile_addition if add_profile else None,
         )
     except OSError:
         profiles = None

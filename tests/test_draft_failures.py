@@ -40,7 +40,7 @@ class DraftFailureTests(DraftRecoveryFixture, unittest.TestCase):
         fsync = os.fsync
         calls = []
 
-        def publish(file, directory, content, revision):
+        def publish(file, directory, content, revision, **checks):
             if file.file_name.startswith("journal-" if legacy else "receipt-"):
                 if legacy:
                     record = json.loads(content)
@@ -58,8 +58,8 @@ class DraftFailureTests(DraftRecoveryFixture, unittest.TestCase):
                         return fsync(fd)
 
                     with patch.object(os, "fsync", sync):
-                        return replace(file, directory, content, revision)
-            return replace(file, directory, content, revision)
+                        return replace(file, directory, content, revision, **checks)
+            return replace(file, directory, content, revision, **checks)
 
         with patch.object(_JournalFile, "_replace", publish):
             yield

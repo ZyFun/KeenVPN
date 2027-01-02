@@ -21,6 +21,7 @@ _MESSAGES = {
     RecoveryState.UNCERTAIN: "Итог шага не подтверждён. Сверьте действующие данные и копию вручную.",
     RecoveryState.SESSION: "Нет исходной ревизии активной сессии. Сохраните журнал и проверьте черновик.",
     RecoveryState.PENDING: "Откройте 2 → 5 для сверки.",
+    RecoveryState.PROFILE_CONTROL: "Нужен контроллер с проверкой VPN-пути и возвратом. Доступен только просмотр.",
     RecoveryState.READ_ONLY: "Только просмотр. Проверьте права и Xray, откройте vpn-menu --apply-draft.",
     RecoveryState.EVIDENCE: "Копия или план не подтверждены. Сверьте их с черновиком и журналом.",
     RecoveryState.CONFLICT: "Текущее состояние расходится с журналом. Сохраните чужие правки и проверьте источники.",
@@ -31,6 +32,7 @@ _MESSAGES = {
     RecoveryState.UNCONFIRMED: "Итог возврата не подтверждён. Сверьте журнал и действующие файлы заново.",
 }
 _STAGES = {
+    DraftStage.PROFILE: "выбор контроллера",
     DraftStage.FILE: "файл", DraftStage.NATIVE: "настройки Keenetic", DraftStage.PROCESS: "служба",
     DraftStage.VERIFY: "проверка", DraftStage.VERIFY_BACKUP: "копия",
     DraftStage.CONFIRM_ACCESS: "подтверждение доступа", DraftStage.CLOSE_DRAFT: "закрытие сессии",
@@ -75,7 +77,9 @@ def show(handler: InspectDraftRecoveryHandler) -> list[str] | ConfirmationReques
         lines.append("Вернуть показанные части Xray к исходным байтам?")
     else:
         lines.append("Файлы уже возвращены. Проверить итог и завершить журнал?")
-    lines.extend(("Служба и автозапуск не меняются. VPN не проверяется.", "1. Отмена", "2. Подтвердить возврат"))
+    notice = ("Контроллер вернёт исходный профиль с проверкой VPN-пути." if result.profile_switch
+              else "Служба и автозапуск не меняются. VPN не проверяется.")
+    lines.extend((notice, "1. Отмена", "2. Подтвердить возврат"))
 
     def confirm() -> list[str]:
         return _lines(handler.confirm(result))

@@ -168,7 +168,8 @@ class PrivateFileStore[StoredT: StoredFile]:
             finally:
                 os.close(directory)
 
-    def _write_file(self, content: bytes, expected_revision: str | None) -> str:
+    def _write_file(self, content: bytes, expected_revision: str | None, *,
+                    before_publish: Callable[[], bool] | None = None) -> str:
         """Записать готовые байты при совпадении ревизии и вернуть новую.
 
         `expected_revision=None` — файла быть не должно. Повреждённый файл
@@ -182,7 +183,7 @@ class PrivateFileStore[StoredT: StoredFile]:
             self._remove_stale(directory)
             current = self._check_revision(directory, expected_revision)
             if current is None or current.revision != revision:
-                self._replace(directory, content, expected_revision)
+                self._replace(directory, content, expected_revision, before_publish=before_publish)
             else:
                 self._confirm(directory, expected_revision)
         return revision
@@ -433,7 +434,8 @@ class PrivateFileStore[StoredT: StoredFile]:
             if stat.S_IMODE(info.st_mode) != _DIRECTORY_MODE:
                 self._raise(StoreFailure.UNSAFE, StoreReason.PERMISSIONS)
 
-    def _replace(self, directory: int, content: bytes, expected_revision: str | None) -> None:
+    def _replace(self, directory: int, content: bytes, expected_revision: str | None, *,
+                 before_publish: Callable[[], bool] | None = None) -> None:
         name = self._temporary_prefix + os.urandom(8).hex()
         descriptor = None
         created = False
@@ -446,6 +448,8 @@ class PrivateFileStore[StoredT: StoredFile]:
             os.fchmod(descriptor, _FILE_MODE)
             write_all(descriptor, content)
             os.fsync(descriptor)
+            if before_publish is not None and before_publish() is not True:
+                self._raise(StoreFailure.CONFLICT)
             self._check_identity(directory)
             # Писатели через хранилище исключены блокировкой. Правку в обход неё, сделанную
             # во время записи временного файла, ловит повторное сравнение; остаётся только

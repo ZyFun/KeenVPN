@@ -70,10 +70,18 @@ class DraftJournalStorage(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class AppliedParts:
+    positions: tuple[int, ...]
+    profile_switch: bool
+
+
 class DraftApplyJournalStorage(DraftJournalStorage, DraftJournalReader, Protocol):
     """Журнал, по которому можно отказать новой попытке при незавершённой предыдущей."""
 
     def is_clear(self) -> bool: ...
+
+    def last_applied_change(self) -> AppliedParts | None: ...
 
     def last_applied_parts(self) -> tuple[int, ...] | None:
         """Вернуть номера частей для последнего подтверждённого diff или None.
@@ -96,6 +104,7 @@ class DraftStage(StrEnum):
     PROCESS = "process"
     VERIFY = "verify"
     VERIFY_BACKUP = "verify_backup"
+    PROFILE = "profile"
     CONFIRM_ACCESS = "confirm_access"
     VERIFY_RESTORED_ROUTE = "verify_restored_route"
     CLOSE_DRAFT = "close_draft"
@@ -210,6 +219,7 @@ class DraftJournal:
         self, storage: DraftJournalStorage, draft_id: str, backup: VerifiedDraftBackup,
         process: dict[str, object] | None, *, file_plan: tuple[DraftFilePlanStep, ...],
         diff_parts: tuple[int, ...] | None, sequence: int | None, receipt_required: bool = True,
+        profile_switch: bool = False,
     ) -> None:
         self._storage = storage
         # ID проверенной копии однозначно определяет одну попытку применения.
@@ -226,6 +236,8 @@ class DraftJournal:
             "diff_parts": diff_parts,
             "sequence": sequence,
         }
+        if profile_switch:
+            self._header["profile_switch"] = True
         if receipt_required:
             self._header["receipt_required"] = True
         self._operation_id = backup.backup_id
@@ -303,9 +315,12 @@ class DraftJournal:
                     DraftStage.FILE, direction, event.source, event.part_index, "started",
                     before_sha256=event.after_sha256, after_sha256=event.before_sha256,
                 ))
+        if self._header.get("profile_switch"):
+            steps.append(replace(verify, stage=DraftStage.PROFILE))
         # Синхронная компенсация после отказа может не содержать проверки маршрута.
         tail = events[2 * len(steps):]
-        if not tail or tail[0]["stage"] != DraftStage.VERIFY or self.events[-1].failure is None:
+        if (self._header.get("profile_switch") or not tail or tail[0]["stage"] != DraftStage.VERIFY
+                or self.events[-1].failure is None):
             steps.append(replace(verify, stage=DraftStage.VERIFY_RESTORED_ROUTE))
         steps.append(verify)
         if len(events) > 2 * len(steps) or (pending_check and len(events) != 2 * len(steps)):

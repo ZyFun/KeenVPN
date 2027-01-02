@@ -4,6 +4,7 @@
 Сценарии не импортируют конкретные адаптеры.
 """
 
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 from enum import StrEnum
 from typing import Protocol
@@ -418,11 +419,13 @@ class DraftSessionStore(DraftSessionReader, Protocol):
     Ревизия — SHA-256 байтов файла. Создание не перезаписывает существующий
     черновик, замена и удаление сверяют ревизию; при расхождении — отказ без изменения
     файла. Отсутствие черновика закрепляется на диске отдельным вызовом.
+    При замене или удалении сессии переключения под общей блокировкой
+    обязательно проверить завершённость попыток в журнале применения.
     Хранилище ничего не применяет к конфигурации.
     """
 
-    def create_draft(self, session: DraftSession) -> str:
-        """Создать черновик, если его нет, и вернуть ревизию; существующий — `draft_revision_conflict`."""
+    def create_draft(self, session: DraftSession, *, before_publish: Callable[[], bool] | None = None) -> str:
+        """Создать отсутствующую сессию. Выполнить проверку под общей с библиотекой блокировкой."""
         ...
 
     def replace_draft(self, session: DraftSession, expected_revision: str) -> str:

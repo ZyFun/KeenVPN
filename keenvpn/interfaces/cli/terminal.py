@@ -278,12 +278,13 @@ def _card_step(navigator: MenuNavigator, line: str, root: _RootHeader) -> list[s
     return [CARD_HINT, "", *render_card(navigator)]
 
 
-def _input_step(navigator: MenuNavigator, line: str, root: _RootHeader) -> list[str]:
+def _input_step(navigator: MenuNavigator, line: str, root: _RootHeader) -> list[str] | ConfirmationRequest:
     """Принять значение: `0` — возврат без выполнения, пустая строка — подсказка, иначе строка передаётся действию.
 
     Уровень закрывается до вызова действия, поэтому результат или отказ
     показывается перед подменю, из которого открыт запрос; введённая строка
-    без перевода строки передаётся как есть и в вывод не попадает.
+    без перевода строки передаётся как есть. При выборе профиля сценарий
+    возвращает отдельное подтверждение с проверенным UUID.
     """
     if parse_choice(line) == 0:
         navigator.back()
@@ -294,6 +295,8 @@ def _input_step(navigator: MenuNavigator, line: str, root: _RootHeader) -> list[
     request = navigator.current.request
     navigator.back()
     result = request.submit(value)
+    if type(result) is ConfirmationRequest:
+        return result
     if type(result) is not list or any(type(item) is not str for item in result):
         raise MenuError("Приём значения возвращает список строк.")
     return ["", *result, "", *render_menu(navigator, root.lines(navigator))]
@@ -390,10 +393,9 @@ def run_menu(
             show(_list_step(navigator, line, root))
         elif type(level) is CardLevel:
             show(_card_step(navigator, line, root))
-        elif type(level) is InputLevel:
-            show(_input_step(navigator, line, root))
         else:
-            step = _menu_step(navigator, actions, line, root)
+            step = (_input_step(navigator, line, root) if type(level) is InputLevel
+                    else _menu_step(navigator, actions, line, root))
             if step is None or type(step) is ExitNotice:
                 if leave(_exit_notice(exit_check) if step is None else step):
                     return EXIT_OK

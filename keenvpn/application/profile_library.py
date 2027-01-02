@@ -32,6 +32,7 @@ class LibraryFailure(StrEnum):
     UNSAFE = "profile_library_unsafe"
     INVALID = "invalid_profile_library"
     BUSY = "profile_library_busy"
+    RECOVERY_PENDING = "profile_recovery_pending"
     CONFLICT = "profile_revision_conflict"
     WRITE_FAILED = "profile_write_failed"
     WRITE_UNCONFIRMED = "profile_write_unconfirmed"
@@ -42,6 +43,7 @@ _MESSAGES = {
     LibraryFailure.ATOMIC_UNAVAILABLE: "Недоступно атомарное переименование без замены файла.",
     LibraryFailure.UNSAFE: "Проверьте тип, владельца и права каталога и записей библиотеки.",
     LibraryFailure.INVALID: "Формат записи повреждён или не поддерживается. Проверьте библиотеку на DATA.",
+    LibraryFailure.RECOVERY_PENDING: "Добавление заблокировано. Сверьте журнал и возврат профиля в 2 → 5.",
     LibraryFailure.BUSY: "Другая операция удерживает блокировку.",
     LibraryFailure.CONFLICT: "Библиотека изменена. Откройте список и заново проверьте добавление.",
     LibraryFailure.WRITE_FAILED: "Не удалось сохранить профиль. Проверьте права и свободное место на DATA.",
@@ -79,7 +81,7 @@ def library_error_detail(error: Exception, *, confirming: bool = False) -> Error
     return ErrorDetail(category, failure.value, message, reason, conflicts)
 
 
-def _checked_snapshot(snapshot: LibrarySnapshot) -> LibrarySnapshot:
+def checked_library_snapshot(snapshot: LibrarySnapshot) -> LibrarySnapshot:
     """Проверить ответ порта до интерпретации полей версии 1."""
     if (type(snapshot) is not LibrarySnapshot or type(snapshot.revision) is not str or not snapshot.revision
             or type(snapshot.identities) is not tuple):
@@ -166,7 +168,7 @@ class ProfileLibraryHandler:
     def inspect(self) -> Result[LibraryView]:
         operation = self._operation_ids()
         try:
-            snapshot = _checked_snapshot(self._library.snapshot())
+            snapshot = checked_library_snapshot(self._library.snapshot())
             view = LibraryView(tuple(
                 ConnectionProfileView(str(item.profile_id), item.protocol, item.format_version, item.name is not None)
                 for item in snapshot.identities
@@ -189,7 +191,7 @@ class ProfileLibraryHandler:
                 ErrorCategory.SOURCE_FAILED, "profile_preparation_failed", "Не удалось подготовить профиль подключения.",
             ))
         try:
-            snapshot = _checked_snapshot(self._library.snapshot())
+            snapshot = checked_library_snapshot(self._library.snapshot())
             if self._max_profiles is not None and len(snapshot.identities) >= self._max_profiles:
                 return failed(operation, self.name, ErrorDetail(
                     ErrorCategory.UNSUPPORTED, "profile_list_limit",

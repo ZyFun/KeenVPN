@@ -44,7 +44,19 @@ class DraftNativePort(Protocol):
         ...
 
 
+type ProfileGuard = Callable[[], Callable[[], bool]]
+type ProfileCheck = tuple[ProfileGuard, Callable[[], bool]]
+
+
 class DraftJournalFileSource(DraftConfigFileSource, Protocol):
+    def profile_source_guard(self) -> Callable[[], bool]:
+        """Вернуть сверку версий всех локальных источников без повторного чтения содержимого."""
+        ...
+
+    def profile_files_private(self, parts: tuple[str, ...], backup: VerifiedDraftBackup | None = None) -> bool:
+        """Сверить владельца и приватные права частей с параметрами VPN."""
+        ...
+
     def check_xray_directory_metadata(self, expected: FileMetadata) -> FileStepFailure | None:
         """Сверить UID, GID и права каталога с проверенной копией."""
         ...
@@ -317,13 +329,25 @@ def _check_pinned_state(
     check_sources: Callable[[], FileStepFailure | None],
     check_process: Callable[[], FileStepFailure | None],
     check_revision: Callable[[], FileStepFailure | None] | None = None,
+    *, profile: ProfileCheck | None = None,
 ) -> FileStepFailure | None:
     """Подтвердить копию и журнал, затем сверить систему, удерживая обе версии."""
     def check() -> FileStepFailure | None:
         if storage.confirm(backup.backup_id, backup.sha256) is not None:
             return FileStepFailure.READ_FAILED
+        if profile is not None:
+            guard, check_dependencies = profile
+            unchanged = guard()
         failure = journal.check_current() or check_sources() or check_process()
-        return failure if failure is not None or check_revision is None else check_revision()
+        if failure is not None:
+            return failure
+        # Сначала все долгие чтения, включая повторную сверку частей после RCI.
+        # Затем зависимости и контроллер. Версии файлов охватывают оба интервала.
+        if check_revision is not None and (failure := check_revision()) is not None:
+            return failure
+        if profile is not None and (check_dependencies() is not True or unchanged() is not True):
+            return FileStepFailure.CONFLICT
+        return None
 
     try:
         with storage.pin_backup(backup.backup_id):
@@ -338,6 +362,18 @@ def _check_directory(files: DraftJournalFileSource, backup: VerifiedDraftBackup)
     return files.check_xray_directory_metadata(backup.xray_directory)
 
 
+def check_local_sources(
+    files: DraftJournalFileSource, expected: dict[BaselineSource, SourceFingerprint],
+) -> FileStepFailure | None:
+    """После запросов RCI ещё раз сверить локальные источники, части Xray последними."""
+    for source in reversed(expected):
+        if source not in _NATIVE_SOURCES:
+            failure = check_file_source(files, expected[source])
+            if failure is not None:
+                return failure
+    return None
+
+
 def _check_sources(
     files: DraftJournalFileSource, expected: dict[BaselineSource, SourceFingerprint],
     publications: dict[DraftFileTarget, FilePublication], backup: VerifiedDraftBackup,
@@ -348,11 +384,9 @@ def _check_sources(
             return failure
     # За время запросов RCI могли измениться и не затронутые попыткой
     # файлы. Перед переходом службы важен весь набор, включая все части Xray.
-    for source in reversed(expected):
-        if source not in _NATIVE_SOURCES:
-            failure = check_file_source(files, expected[source])
-            if failure is not None:
-                return failure
+    failure = check_local_sources(files, expected)
+    if failure is not None:
+        return failure
     for target, publication in publications.items():
         failure = files.check_draft_file_publication(target, publication)
         if failure is not None:

@@ -11,11 +11,11 @@ import stat
 from typing import NoReturn
 
 from keenvpn.adapters.entware_files import (
-    DIRECTORY_FLAGS, PathFailure, confirm_directory_path, digest_file, walk_directory,
+    DIRECTORY_FLAGS, PathFailure, confirm_directory_path, digest_file, directory_versions, file_version, walk_directory,
 )
 from keenvpn.adapters.file_writes import exclusive_rename_available, read_linux_inode_flags, rename_new_file, write_all
-from keenvpn.adapters.router_sources import XRAY_PART_LIMIT, SourceFingerprints
-from keenvpn.application.draft_backup import FileMetadata
+from keenvpn.adapters.router_sources import XRAY_PART_COUNT_LIMIT, XRAY_PART_LIMIT, SourceFingerprints
+from keenvpn.application.draft_backup import BackupXrayDirectory, FileMetadata, VerifiedDraftBackup
 from keenvpn.application.draft_file_apply import (
     DraftFileChange, DraftFileTarget, FilePublication, FileStepFailure, FileStepResult,
 )
@@ -219,6 +219,33 @@ def _probe_exclusive_rename(parent: int) -> bool:
 
 class DraftConfigFiles(SourceFingerprints):
     """Штатные отпечатки, копирование и атомарная запись отдельных файлов."""
+
+    def profile_source_guard(self) -> Callable[[], bool]:
+        """За время сверки зависимостей не должны измениться и соседние файлы."""
+        def versions():
+            return (tuple(file_version(path) for path, _ in self._files.values()),
+                    directory_versions(self._xray, ".json", XRAY_PART_COUNT_LIMIT))
+
+        start = versions()
+        return lambda: versions() == start
+
+    def profile_files_private(self, parts: tuple[str, ...], backup: VerifiedDraftBackup | None = None) -> bool:
+        """Не переносить секреты на чужой файл или в файл с групповым либо общим доступом."""
+        try:
+            current = self.read_backup_source(BaselineSource.XRAY_CONFIGS)
+            if type(current) is not BackupXrayDirectory or not parts:
+                return False
+            saved = {} if backup is None else {
+                name: meta for source, name, meta in backup.files if source is BaselineSource.XRAY_CONFIGS
+            }
+            for name in parts:
+                meta = current.parts[name].metadata
+                if (meta.uid != os.geteuid() or meta.mode != 0o600
+                        or name in saved and meta != saved[name]):
+                    return False
+            return True
+        except Exception:
+            return False
 
     def _location(self, target: DraftFileTarget) -> tuple[str, str, int]:
         if target.source is BaselineSource.XRAY_CONFIGS and valid_part_name(target.part):

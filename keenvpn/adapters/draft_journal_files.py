@@ -10,7 +10,7 @@ from keenvpn.adapters.private_files import StoreFailure
 from keenvpn.adapters.router_sources import XRAY_PART_LIMIT
 from keenvpn.application.draft_file_apply import FileStepFailure
 from keenvpn.application.draft_journal import (
-    DRAFT_JOURNAL_SCHEMA_VERSION, DraftJournalBusy, DraftJournalStatus, DraftStage, PendingJournal,
+    DRAFT_JOURNAL_SCHEMA_VERSION, AppliedParts, DraftJournalBusy, DraftJournalStatus, DraftStage, PendingJournal,
     PublicationHistory, StageDirection,
 )
 from keenvpn.application.ports import StoreReason
@@ -75,7 +75,8 @@ def _valid_event(event: object) -> bool:
                                         FileStepFailure.WRITE_FAILED)
             or event["cleanup_failed"] is not False or event["process_revision"] is not None):
         return False
-    if event["stage"] in (*_VERIFICATIONS, DraftStage.CLOSE_DRAFT, DraftStage.VERIFY_RESTORED_ROUTE):
+    if event["stage"] in (*_VERIFICATIONS, DraftStage.PROFILE, DraftStage.CONFIRM_ACCESS,
+                          DraftStage.CLOSE_DRAFT, DraftStage.VERIFY_RESTORED_ROUTE):
         return all(event[key] is None for key in ("source", "part_index", "before_sha256", "after_sha256", "publication"))
     if event["stage"] != DraftStage.FILE or not _valid_xray_replacement(event):
         return False
@@ -107,7 +108,8 @@ def _consistent_publications(finished: list[dict]) -> bool:
     return True
 
 
-def _finished_events(events: object, status: str, file_plan: object, diff_parts: object) -> bool:
+def _finished_events(events: object, status: str, file_plan: object, diff_parts: object,
+                     profile_switch: bool = False) -> bool:
     """Подтвердить завершение замены существующих частей Xray из доступного режима меню."""
     if type(file_plan) is not list or not 0 < len(file_plan) <= MAX_BASELINE_PARTS:
         return False
@@ -139,15 +141,17 @@ def _finished_events(events: object, status: str, file_plan: object, diff_parts:
     verificators = _stages(forward[file_count:])
     if verificators and file_count != len(file_plan):
         return False
+    checks_forward = ((DraftStage.PROFILE, *_VERIFICATIONS, DraftStage.CONFIRM_ACCESS)
+                      if profile_switch else _VERIFICATIONS)
     failures = [event["failure"] for event in forward]
     if status == DraftJournalStatus.APPLIED:
-        return (not reverse and verificators == (*_VERIFICATIONS, DraftStage.CLOSE_DRAFT)
+        return (not reverse and verificators == (*checks_forward, DraftStage.CLOSE_DRAFT)
                 and all(failure is None for failure in failures))
     if any(failure is not None for failure in failures[:-1]):
         return False
     if status == DraftJournalStatus.REJECTED:
         return failures[-1] is not None and not reverse and len(forward) == 1 and not verificators
-    if status != DraftJournalStatus.COMPENSATED or verificators != _VERIFICATIONS[:len(verificators)]:
+    if status != DraftJournalStatus.COMPENSATED or verificators != checks_forward[:len(verificators)]:
         return False
     if changes[-1]["failure"] is not None:
         changes = changes[:-1]
@@ -155,8 +159,10 @@ def _finished_events(events: object, status: str, file_plan: object, diff_parts:
         return False
     # Явный возврат сохранённого префикса всегда включает проверку исходного режима.
     checks = (DraftStage.VERIFY_RESTORED_ROUTE, DraftStage.VERIFY)
+    if profile_switch:
+        checks = (DraftStage.PROFILE, *checks)
     tail = _stages(reverse[1 + len(changes):])
-    if tail != checks and (failures[-1] is None or tail != (DraftStage.VERIFY,)):
+    if tail != checks and (profile_switch or failures[-1] is None or tail != (DraftStage.VERIFY,)):
         return False
     if reverse[0]["stage"] != DraftStage.VERIFY:
         return False
@@ -174,7 +180,7 @@ class _StoredJournalStatus:
     draft_revision: str | None
     receipt_required: bool
     sequence: int | None
-    applied_parts: tuple[int, ...] | None
+    applied_parts: AppliedParts | None
 
 
 class _JournalStatusFile(_JournalFile):
@@ -191,11 +197,15 @@ class _JournalStatusFile(_JournalFile):
             and all(valid_metadata_revision(document.get(key)) for key in ("draft_revision", "backup_sha256"))
             and type(sequence) is int and sequence > 0 and "pending_check" not in document
             and "process" in document and document["process"] is None
-            and _finished_events(document.get("events"), status, document.get("file_plan"), diff_parts)
+            and ("profile_switch" not in document or (
+                document["profile_switch"] is True and document.get("receipt_required") is True))
+            and _finished_events(document.get("events"), status, document.get("file_plan"), diff_parts,
+                                 profile_switch="profile_switch" in document)
         )
         return _StoredJournalStatus(
             stored.revision, document.get("draft_revision"), _requires_receipt(document), sequence if finished else None,
-            tuple(diff_parts) if finished and status == DraftJournalStatus.APPLIED else None,
+            AppliedParts(tuple(diff_parts), "profile_switch" in document)
+            if finished and status == DraftJournalStatus.APPLIED else None,
         )
 
 
@@ -330,6 +340,10 @@ class DraftJournalFiles:
         return max(confirmed, default=0) + 1
 
     def last_applied_parts(self) -> tuple[int, ...] | None:
+        change = self.last_applied_change()
+        return change.positions if change else None
+
+    def last_applied_change(self) -> AppliedParts | None:
         """Выбрать последний подтверждённый diff в порядке применения."""
         confirmed = self._scan()
         if confirmed is None:
@@ -339,7 +353,7 @@ class DraftJournalFiles:
 
     def _scan(
         self, *, except_name: str | None = None, pending: list[PendingJournal] | None = None,
-    ) -> dict[int, tuple[int, ...] | None] | None:
+    ) -> dict[int, AppliedParts | None] | None:
         directory_guard = _JournalFile(self._directory, "scan", self._parent_identity)
         confirmed = {}
         with directory_guard._locked_directory(sync_parent=pending is None) as directory:

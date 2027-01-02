@@ -28,9 +28,11 @@ from keenvpn.application.draft_session import (
     draft_revision_token, store_error_detail,
 )
 from keenvpn.application.draft_watchdog import (
-    WATCHDOG_UNAVAILABLE, AccessPrompt, ConfirmedDraftApply, DraftAccessWindow, DraftWatchdogPort, valid_timeout,
+    WATCHDOG_UNAVAILABLE, AccessPrompt, ConfirmedDraftApply, DraftAccessWindow, DraftWatchdogPort,
+    ProfileTransition, valid_timeout,
 )
 from keenvpn.application.ports import DraftApplyLock, DraftSessionStoreError, DraftStoreFailure
+from keenvpn.application.profile_switch import SWITCH_BINDINGS, SWITCH_CONTROL, SWITCH_LIBRARY
 from keenvpn.application.source_baseline import BASELINE_CHANGED, BASELINE_CHECK, BASELINE_UNAVAILABLE
 from keenvpn.domain.draft_session import StoredDraftSession, valid_draft_id
 from keenvpn.domain.draft_snapshot import PreparedSnapshot
@@ -77,6 +79,7 @@ GUARDED_APPLY_ERRORS = (
     _PROCESS_CHANGED, _FILE_RESTORE_UNAVAILABLE, _SEQUENCE_REQUIRED, _PREFLIGHT_FAILED,
     *DRAFT_BACKUP_ERRORS, *DRAFT_FILE_ERRORS,
     *(store_error_detail(DraftSessionStoreError(failure)) for failure in DraftStoreFailure),
+    SWITCH_BINDINGS, SWITCH_CONTROL, SWITCH_LIBRARY,
 )
 
 
@@ -155,6 +158,7 @@ def run_guarded_draft_apply(
     verify: Callable[[], bool], verify_restored: Callable[[], bool], confirm_access: AccessPrompt,
     native: DraftNativePort | None = None, process: DraftProcessPort | None = None,
     check_before_publication: Callable[[], FileStepFailure | None] | None = None,
+    transition: ProfileTransition | None = None,
 ) -> DraftJournalStatus | ErrorDetail:
     """Применить согласованный diff в отдельном процессе с ограниченным сроком ответа.
 
@@ -165,6 +169,10 @@ def run_guarded_draft_apply(
     if (type(command) is not ConfirmedDraftApply or not valid_draft_id(command.draft_id)
             or not valid_metadata_revision(command.revision)
             or not valid_timeout(command.timeout_seconds)
+            or (command.sequence is not None and (type(command.sequence) is not int or command.sequence < 1))
+            or (command.sequence is None) != (transition is None)
+            or (transition is not None and (type(transition) is not ProfileTransition
+                or command.process_change is not None or check_before_publication is None))
             or not all(map(callable, (check_candidate, verify, verify_restored, confirm_access)))
             or (command.process_change is not None and not _valid_process_change(command.process_change))):
         return invalid_command()
@@ -186,7 +194,9 @@ def run_guarded_draft_apply(
             check_candidate=checked, verify=verify, verify_restored=verify_restored,
             check_before_publication=check_before_publication, native=native, process=process,
             process_change=command.process_change, requires_network_verification=True,
-            window=window, timeout_seconds=command.timeout_seconds,
+            window=window, timeout_seconds=command.timeout_seconds, transition=transition,
+            next_session_sequence=journal_storage.next_sequence if transition is not None else None,
+            expected_sequence=command.sequence,
         )
         if isinstance(result, ErrorDetail):
             return _guarded_error(result, _PREFLIGHT_FAILED)
@@ -218,6 +228,7 @@ def _run_draft_journal_apply(
     process_change: ProcessChange | None = None,
     requires_network_verification: bool = False, verify_restored: Callable[[], bool] | None = None,
     window: DraftAccessWindow | None = None, timeout_seconds: int | None = None,
+    transition: ProfileTransition | None = None,
 ) -> DraftJournalApplyResult | DraftFileApplyRejection | ErrorDetail:
     """Внутренний исполнитель Prepare/ApplySavedDraft под общей блокировкой.
 
@@ -246,9 +257,10 @@ def _run_draft_journal_apply(
 
     if requires_network_verification:
         if (type(window) is not DraftAccessWindow or not valid_timeout(timeout_seconds)
-                or next_session_sequence is not None):
+                or (next_session_sequence is None) != (transition is None)
+                or (transition is not None and type(transition) is not ProfileTransition)):
             return WATCHDOG_UNAVAILABLE
-    elif window is not None or timeout_seconds is not None:
+    elif window is not None or timeout_seconds is not None or transition is not None:
         return invalid_command()
     close_session = next_session_sequence is not None or window is not None
 
@@ -333,6 +345,8 @@ def _run_draft_journal_apply(
         if isinstance(changes, ErrorDetail):
             return changes
         try:
+            if transition is not None and files.profile_files_private(transition.private_parts, backup) is not True:
+                return _PREFLIGHT_FAILED
             if _check_directory(files, backup) is not None:
                 return _PREFLIGHT_FAILED
             error = check_file_creations(changes, files, include_restores=True)
@@ -387,8 +401,12 @@ def _run_draft_journal_apply(
             return check_backup() or journal.check_current()
 
         def check_before_write() -> FileStepFailure | None:
+            def dependencies() -> bool:
+                return check_before_publication() is None
+
             failure = check_revision() or _check_pinned_state(
                 storage, backup, journal, check_sources, check_process, check_revision,
+                profile=(transition.guard, dependencies) if transition is not None else None,
             )
             if failure is None and window is not None and not window.pending():
                 return FileStepFailure.CONFLICT
@@ -431,6 +449,17 @@ def _run_draft_journal_apply(
 
             steps.append(_process_step(process, process_change, observed, check_prepared, check_before_write))
 
+        if transition is not None:
+            def activate() -> _Outcome:
+                # Последним перед командой проверяем срок и связь, в том числе
+                # после повторного чтения привязок и состояния контроллера.
+                def recheck() -> bool:
+                    return check_before_publication() is None and check_before_write() is None
+
+                return _Outcome(None if transition.activate(recheck) is True else FileStepFailure.CONFLICT)
+
+            steps.append(_Step(DraftStage.PROFILE, activate))
+
         def verify_applied() -> _Outcome:
             if verify() is not True or (window is not None and not window.pending()):
                 return _Outcome(FileStepFailure.CONFLICT)
@@ -446,7 +475,8 @@ def _run_draft_journal_apply(
         def check_applied_and_backup() -> FileStepFailure | None:
             return _check_pinned_state(
                 storage, backup, journal, check_sources, check_process,
-                check_revision if sequence is None and not closed else None,
+                check_revision if not closed and (sequence is None or window is not None) else None,
+                profile=(transition.guard, transition.check_applied) if transition else None,
             )
 
         steps.append(_Step(DraftStage.VERIFY_BACKUP, lambda: _Outcome(check_applied_and_backup())))
@@ -466,12 +496,14 @@ def _run_draft_journal_apply(
         journal = DraftJournal(
             journal_storage, stored.session.draft_id, backup,
             _process_record(process_change, process_before), file_plan=file_plan, diff_parts=diff_parts,
-            sequence=sequence,
+            sequence=sequence, profile_switch=transition is not None,
         )
 
         error = check_unnumbered_history()
         if error is not None:
             return error
+        if transition is not None and transition.ready() is not True:
+            return _PREFLIGHT_FAILED
         if window is not None and not window.arm(backup.backup_id, timeout_seconds):
             return WATCHDOG_UNAVAILABLE
         status = _execute(journal, steps, check_backup, check_process, check_draft, window)
@@ -494,10 +526,15 @@ def _run_draft_journal_apply(
             verify_return = _compensate_draft(
                 stored, backup, journal, files, storage, check_revision, native, process, process_change,
                 verify_restored=verify_restored,
+                restore_profile=transition.restore if transition is not None else None,
+                check_dependencies=transition.check_restore if transition is not None else None,
+                profile_guard=transition.guard if transition is not None else None,
             )
             status = journal.finish(DraftJournalStatus.COMPENSATED, verify_return)
         else:
-            status = journal.finish(status, lambda: check_applied_and_backup() is None)
+            status = journal.finish(status, lambda: (
+                (transition is None or verify() is True) and check_applied_and_backup() is None
+            ))
         return DraftJournalApplyResult(backup, status, tuple(journal.events), journal.confirmed_events, journal.failed)
 
     def lock_release_failed(result: DraftJournalApplyResult | ErrorDetail) -> DraftJournalApplyResult | DraftFileApplyRejection:

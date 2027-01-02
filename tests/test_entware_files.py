@@ -58,6 +58,34 @@ class FilesCase(unittest.TestCase):
         return error
 
 
+class VersionTests(FilesCase):
+    def test_tracks_edits_and_replacements_without_reading_bytes(self):
+        path = self.root / "parts/main.json"
+        self.assertIsNone(entware_files.file_version(str(path)))
+        self.write("parts/other.json", b"{}")
+        self.assertIsNone(entware_files.file_version(str(path)))
+        path.write_bytes(b"{}")
+        with patch.object(os, "read", side_effect=AssertionError):
+            version = entware_files.file_version(str(path))
+            directory, entries = entware_files.directory_versions(str(path.parent), ".json", 2)
+            self.assertEqual(entries["main.json"], version)
+            path.write_bytes(b"{}\n")
+            self.assertNotEqual(entries, entware_files.directory_versions(str(path.parent), ".json", 2)[1])
+            other = self.write("other", b"{}")
+            other.replace(path)
+            self.assertNotEqual(version, entware_files.file_version(str(path)))
+            self.assertEqual(directory[:2], entware_files.directory_versions(str(path.parent), ".json", 2)[0][:2])
+
+    def test_refuses_links_and_excess_parts(self):
+        path = self.write("parts/main.json", b"{}")
+        self.assert_failure(lambda: entware_files.directory_versions(str(path.parent), ".json", 0),
+                            Failure.TOO_LARGE)
+        link = path.with_name("link.json")
+        link.symlink_to(path)
+        self.assert_failure(lambda: entware_files.file_version(str(link)), Failure.UNSAFE)
+        self.assert_failure(lambda: entware_files.directory_versions(str(path.parent), ".json", 2), Failure.UNSAFE)
+
+
 class ReadFileTests(FilesCase):
     def test_reads_regular_file_within_limit(self):
         self.write("etc/xkeen/xkeen.json", b'{"xkeen": {}}')

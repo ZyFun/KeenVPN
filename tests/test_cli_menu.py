@@ -12,6 +12,7 @@ from keenvpn.application.keenetic_devices import ListKeeneticDevices
 from keenvpn.application.manager_metadata import InspectManagerMetadata
 from keenvpn.application.menu_exit import InspectMenuExit
 from keenvpn.application.profile_library import ProfileLibraryHandler
+from keenvpn.application.profile_switch import ProfileSwitchHandler
 from keenvpn.application.proxy_config import InspectProxyConfig
 from keenvpn.application.proxy_connections import InspectConnections
 from keenvpn.application.quick_check import QuickCheck
@@ -304,6 +305,7 @@ class TreeTests(unittest.TestCase):
             "status.quick_check": QuickCheck.name,
             "connections.list": InspectConnections.name,
             "connections.add_link": ProfileLibraryHandler.name,
+            "connections.select_group": ProfileSwitchHandler.name,
             "routing.list": ListRoutingRules.name,
             "routing.explain": ExplainRoute.name,
             "devices.list": ListKeeneticDevices.name,

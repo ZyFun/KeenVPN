@@ -2,7 +2,8 @@
 
 from dataclasses import replace
 
-from keenvpn.application.contract import OperationIdFactory
+from keenvpn.application.contract import ErrorDetail, OperationIdFactory
+from keenvpn.application.profile_switch import ProfileAssignment, ProfileSwitchHandler, SwitchIssue
 from keenvpn.application.profile_library import ProfileLibraryHandler
 from keenvpn.application.profiles import ConnectionProfileView
 from keenvpn.application.proxy_config import InspectProxyConfigHandler
@@ -18,7 +19,11 @@ from keenvpn.interfaces.cli.presentation import (
     INDENT, xray_position, count, HIDDEN, identifier, known_value, present_error, present_result,
 )
 
+from keenvpn.interfaces.cli.sections.draft import present_draft_diff
+
+
 ACTION_CAPTIONS = {
+    "connections.select_group": "Выбор одного UUID для черновика. Группа не меняется.",
     "connections.list": "Библиотека DATA и конфигурация Xray. Доступны поиск и карточки.",
     "connections.add_link": "Закрытый ввод и проверка ссылки. Сохранение в библиотеку без включения.",
 }
@@ -137,21 +142,30 @@ def present_connections(view: ConnectionsView, *, reserved_profiles: int = 0) ->
                     summary=tuple(summary), split_preview=False)
 
 
-def _profile_entry(number: int, profile: ConnectionProfileView) -> ListEntry:
+def _profile_entry(number: int, profile: ConnectionProfileView, assignment: ProfileAssignment | None) -> ListEntry:
     uid, protocol = identifier(profile.profile_id), identifier(profile.protocol)
     brief = f"Библиотека · {protocol} · {uid}"
+    configured = "Привязки к Xray нет в данных библиотеки. Назначение неизвестно."
+    selected = "Фактический выбор контроллера неизвестен."
+    if assignment is not None:
+        configured = "Привязки к Xray нет."
+        if uid == str(assignment.configured):
+            configured = "Назначен в конфигурации Xray."
+        elif any(uid == str(key) for key in assignment.bound):
+            configured = "Есть выходы Xray без назначения основным."
+        if assignment.selected is not None:
+            selected = "Контроллер выбрал этот профиль." if uid == str(assignment.selected) else "Контроллер выбрал другой профиль."
     card = (
         "Библиотека DATA · сохранённый профиль", f"UUID: {uid}",
         f"Протокол: {protocol} · версия: {count(profile.format_version)}",
-        f"Имя и параметры: {HIDDEN}", "Привязки к Xray нет.",
-        "Фактический выбор контроллера неизвестен.",
+        f"Имя и параметры: {HIDDEN}", configured, selected,
     )
     preview = (card[0], card[1], f"Протокол: {protocol}", *card[-2:])
-    return ListEntry(number, brief + " · без привязки к Xray", card, brief=brief, preview=preview)
+    return ListEntry(number, brief + " · " + configured, card, brief=brief, preview=preview)
 
 
 def _list(connections: InspectConnectionsHandler | None, profiles: ProfileLibraryHandler | None,
-          *, missing_data: bool) -> MenuList | list[str]:
+          *, missing_data: bool, selection: ProfileSwitchHandler | None) -> MenuList | list[str]:
     xray = connections.execute(InspectConnections()) if connections else None
     if profiles is None:
         result = present_result(xray, present_connections)
@@ -172,9 +186,12 @@ def _list(connections: InspectConnectionsHandler | None, profiles: ProfileLibrar
     if not library.succeeded:
         return replace(listing, header=(*listing.header, *present_error(library.error)),
                        summary=(*listing.summary, "Библиотека недоступна. Подробности — i."))
-    summary = (f"Профилей в библиотеке: {len(items)} · Выбор контроллера неизвестен.",)
+    assignment = selection.assignment() if selection is not None else None
+    selected = ("Выбор контроллера неизвестен." if assignment is None or assignment.selected is None
+                else f"Контроллер выбрал {assignment.selected}.")
+    summary = (f"Профилей в библиотеке: {len(items)} · {selected}",)
     entries = listing.entries
-    saved = tuple(_profile_entry(n, item) for n, item in enumerate(items[:MAX_ITEM_NUMBER], len(entries) + 1))
+    saved = tuple(_profile_entry(n, item, assignment) for n, item in enumerate(items[:MAX_ITEM_NUMBER], len(entries) + 1))
     if items and (len(saved) < len(items) or (total_xray is not None and len(entries) < total_xray)):
         shown = f"Показано из Xray: {len(entries)} из {total_xray}. " if total_xray is not None else ""
         summary += (f"{shown}Из библиотеки: {len(saved)} из {len(items)}.",)
@@ -213,14 +230,50 @@ def _add_link(sources: MenuSources, operation_ids: OperationIdFactory) -> ValueR
                          "0 или пустая строка — отмена."), submit, secret=True)
 
 
+def _select(handler: ProfileSwitchHandler) -> ValueRequest:
+    def submit(value: str):
+        preview = handler.prepare(value)
+        if isinstance(preview, ErrorDetail):
+            return present_error(preview)
+        if type(preview) is SwitchIssue:
+            return [preview.value]
+
+        def save():
+            result = handler.save(preview)
+            if isinstance(result, ErrorDetail):
+                return present_error(result)
+            if result is not None:
+                return [result.value]
+            return ["Черновик сохранён. Профиль не переключён.", "Для отдельного подтверждения откройте 7 → 3."]
+
+        return ConfirmationRequest((
+            f"Назначен {preview.original}", f"Выбран {preview.target}",
+            *present_draft_diff(preview.diff),
+            "Сохранить черновик без переключения?", "1. Отмена", "2. Сохранить черновик",
+        ), save, require_review=True)
+
+    return ValueRequest(("Введите UUID одного профиля из 3 → 1. Группа не меняется.",
+                         "0 — отмена."), submit)
+
+
 def bind_actions(bindings: SectionActions, proxy: InspectProxyConfigHandler | None,
                  sources: MenuSources, operation_ids: OperationIdFactory) -> None:
     """Чтение библиотеки и Xray независимо. Только явный режим разрешает добавление."""
     connections = InspectConnectionsHandler(proxy, operation_ids=operation_ids) if proxy else None
     profiles = ProfileLibraryHandler(sources.profiles, operation_ids=operation_ids) if sources.profiles else None
     missing_data = sources.storage_error is not None or sources.profile_unavailable is UnavailableReason.STORAGE_NOT_CONFIRMED
+    selection = sources.draft_apply.profile_selection if sources.draft_apply else None
+    if profiles is not None:
+        if (selection is not None and not missing_data and selection.runtime.library is sources.profiles
+                and sources.draft_store is not None):
+            bindings["connections.select_group"] = lambda: _select(selection)
+        else:
+            selection = None
+            bindings["connections.select_group"] = UnavailableReason.PROFILE_CONTROL
+    if missing_data:
+        bindings["connections.select_group"] = UnavailableReason.STORAGE_NOT_CONFIRMED
     if connections or profiles:
-        bindings["connections.list"] = lambda: _list(connections, profiles, missing_data=missing_data)
+        bindings["connections.list"] = lambda: _list(connections, profiles, missing_data=missing_data, selection=selection)
     if missing_data:
         bindings["connections.add_link"] = UnavailableReason.STORAGE_NOT_CONFIRMED
     elif profiles is not None:

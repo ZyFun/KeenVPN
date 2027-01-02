@@ -11,6 +11,8 @@ from keenvpn.application.draft_session import (
     DraftView, INVALID_STORE_RESULT, read_expected_draft, store_error_detail, valid_expected_draft,
 )
 from keenvpn.application.ports import DraftSessionStore
+from keenvpn.application.profile_switch import SWITCH_KEY
+from keenvpn.domain.manager_metadata import UnknownFields
 from keenvpn.application.source_baseline import compare_baseline
 from keenvpn.domain.draft_candidate_state import build_draft_candidate
 from keenvpn.domain.draft_session import draft_revision, encode_draft_session
@@ -88,7 +90,13 @@ class UpdateDraftHandler:
             prepared = prepare_snapshot(state.original, require_sorted_parts=True)
             if compare_baseline(prepared, stored.session.baseline) is not None:
                 return failed(operation_id, name, _ORIGINAL_MISMATCH)
-            session = replace(stored.session, candidate=state)
+            extra = stored.session.extra
+            if SWITCH_KEY in extra.names and state != previous:
+                # Явный выбор относился только к исходному кандидату.
+                fields = extra.export()
+                del fields[SWITCH_KEY]
+                extra = UnknownFields(fields)
+            session = replace(stored.session, candidate=state, extra=extra)
             content = encode_draft_session(session)
         except Exception:
             return failed(operation_id, name, _INVALID_CANDIDATE)

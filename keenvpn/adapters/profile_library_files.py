@@ -12,6 +12,7 @@ import stat
 from uuid import UUID
 
 from keenvpn.adapters.file_writes import exclusive_rename_available, rename_new_file
+from keenvpn.adapters.entware_files import directory_versions
 from keenvpn.adapters.private_files import PrivateFileStore, StoreFailure
 from keenvpn.adapters.trojan_uri import valid_trojan_server
 from keenvpn.application.ports import DraftSessionStoreError, DraftStoreFailure, StoreReason
@@ -253,6 +254,11 @@ class ProfileLibraryFiles:
                 identities.append(stored.profile.identity)
             self._directory._check_identity(directory)
         return LibrarySnapshot(digest.hexdigest(), tuple(identities))
+
+    def library_guard(self, count: int) -> Callable[[], bool]:
+        """Контроль состава и версий файлов на время сверки зависимостей переключения."""
+        before = directory_versions(self._path, ".json", count)
+        return lambda: directory_versions(self._path, ".json", count) == before
 
     def snapshot(self) -> LibrarySnapshot:
         self._check_data()

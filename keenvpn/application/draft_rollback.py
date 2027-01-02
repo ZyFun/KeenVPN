@@ -19,11 +19,12 @@ from keenvpn.application.draft_journal import (
 )
 from keenvpn.application.draft_journal_steps import (
     DraftJournalApplyResult, DraftJournalFileSource, DraftNativePort, DraftProcessPort, NativeChange,
-    ProcessChange, ProcessSnapshot, ProcessState, _NATIVE_SOURCES, _Outcome, _Step, _check_pinned_state, _check_sources,
+    ProcessChange, ProcessSnapshot, ProcessState, ProfileGuard, _NATIVE_SOURCES, _Outcome, _Step, _check_pinned_state, _check_sources,
     _file_step, _native_step, _process_overlaps_xkeen_autostart, _process_record, _process_step, _run_step,
     _valid_process_change, _valid_snapshot,
 )
 from keenvpn.application.draft_session import read_stored_draft, store_error_detail
+from keenvpn.application.draft_watchdog import ChangeProfile
 from keenvpn.application.ports import DraftApplyLock
 from keenvpn.application.source_baseline import compare_baseline
 from keenvpn.domain.config_document import parse_strict_json_object
@@ -106,6 +107,7 @@ def _validate_publications(journal: DraftJournal, plan: _Plan) -> None:
 def _resume(
     stored: StoredDraftSession, storage: DraftBackupStorage,
     journals: DraftJournalStorage, operation_id: str, revision: str, *, recover_files: bool = False,
+    profile_switch: bool = False,
 ) -> tuple[DraftJournal, _Plan]:
     content = journals.read_pending(operation_id, revision)
     if type(content) is not bytes or metadata_revision(content) != revision:
@@ -142,26 +144,31 @@ def _resume(
         intents.append(DraftStageEvent(DraftStage.PROCESS, StageDirection.APPLY, None, None, "started"))
     if not intents:
         raise ValueError("Нет изменяемых ресурсов.")
+    if ("profile_switch" in document) != profile_switch or (profile_switch and (
+            not recover_files or document["profile_switch"] is not True)):
+        raise ValueError("Возврат профиля требует проверенного контроллера.")
     sequence = document["sequence"]
     diff_parts = None
     if sequence is not None:
         xray = BaselineSource.XRAY_CONFIGS
         if (type(sequence) is not int or sequence < 1 or len(names) != len(intents)
-                or check_file_apply_scope(stored.session.candidate) is not None):
+                or (not profile_switch and check_file_apply_scope(stored.session.candidate) is not None)
+                or (profile_switch and any(item.before is None or item.content is None for item in plan.files))):
             raise ValueError("Попытка не соответствует файловому режиму.")
         indices = {name: index for index, name in enumerate(sorted(plan.original.sources[xray]))}
         diff_parts = tuple(indices[name] for name in names)
-    # Только ненумерованная попытка сторожа может завершаться подтверждённой
-    # парой проверки доступа. Закрытие сессии в план возврата не входит.
+    # Прямые шаги контроллера проверяются даже при возврате из нового входа.
+    if profile_switch:
+        intents.append(DraftStageEvent(DraftStage.PROFILE, StageDirection.APPLY, None, None, "started"))
     checks = (DraftStage.VERIFY, DraftStage.VERIFY_BACKUP)
-    if sequence is None:
+    if sequence is None or profile_switch:
         checks += (DraftStage.CONFIRM_ACCESS,)
     for stage in checks:
         intents.append(DraftStageEvent(stage, StageDirection.APPLY, None, None, "started"))
     journal = DraftJournal(
         journals, stored.session.draft_id, plan.backup, process_record,
         file_plan=tuple(file_plan), diff_parts=diff_parts, sequence=sequence,
-        receipt_required="receipt_required" in document,
+        receipt_required="receipt_required" in document, profile_switch=profile_switch,
     )
     journal.resume_forward(
         content, document["events"], intents, recover_files=recover_files,
@@ -176,7 +183,8 @@ def _compensate_draft(
     storage: DraftBackupStorage, check_revision: Callable[[], FileStepFailure | None],
     native: DraftNativePort | None, process: DraftProcessPort | None, process_change: ProcessChange | None,
     *, verify_restored: Callable[[], bool] | None, saved_plan: _Plan | None = None,
-    check_dependencies: Callable[[], bool] | None = None,
+    restore_profile: ChangeProfile | None = None,
+    check_dependencies: Callable[[], bool] | None = None, profile_guard: ProfileGuard | None = None,
 ) -> Callable[[], bool] | None:
     """Вернуть подтверждённые шаги и предоставить сверку результата под той же блокировкой.
 
@@ -220,7 +228,11 @@ def _compensate_draft(
         return check_sources()
 
     def check_before_write() -> FileStepFailure | None:
-        return _check_pinned_state(storage, backup, journal, check_live_sources, check_process, check_revision)
+        if restore_profile is not None and (profile_guard is None or check_dependencies is None):
+            return FileStepFailure.CONFLICT
+        profile = (profile_guard, check_dependencies) if restore_profile is not None else None
+        return _check_pinned_state(storage, backup, journal, check_live_sources, check_process, check_revision,
+                                   profile=profile)
 
     def check_prepared() -> FileStepFailure | None:
         return check_evidence() or check_sources() or check_process() or check_revision()
@@ -309,6 +321,12 @@ def _compensate_draft(
     # дополнительно проверить фактический результат перед терминальной записью.
     final_started = any(event.stage is DraftStage.VERIFY for event in returning[2:])
     route_checked = any(event.stage is DraftStage.VERIFY_RESTORED_ROUTE for event in returned)
+    if restore_profile is not None and not any(event.stage is DraftStage.PROFILE for event in returned):
+        def restore() -> _Outcome:
+            ok = restore_profile(lambda: check_before_write() is None)
+            return _Outcome(None if ok is True else FileStepFailure.CONFLICT)
+
+        reverse.append(_Step(DraftStage.PROFILE, restore))
     if verify_restored is not None and not (route_checked or final_started):
         def verify_route() -> _Outcome:
             return _Outcome(None if verify_restored() is True else FileStepFailure.CONFLICT)
@@ -329,7 +347,7 @@ def _compensate_draft(
             return None
     except Exception:
         return None
-    return lambda: check_before_write() is None
+    return lambda: (restore_profile is None or verify_restored() is True) and check_before_write() is None
 
 
 def rollback_draft(

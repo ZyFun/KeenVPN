@@ -10,13 +10,16 @@
 не применяет: конфигурация Xray и XKeen, Keenetic и службы не затрагиваются.
 """
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 import os
 import stat
 
+from keenvpn.adapters.entware_files import file_version
 from keenvpn.adapters.file_writes import exclusive_rename_available, read_linux_inode_flags, rename_new_file
-from keenvpn.adapters.private_files import PrivateFileStore, StoreFailure
+from keenvpn.adapters.private_files import PROTECTED_DIRECTORIES, PrivateFileStore, StoreFailure
+from keenvpn.application.draft_journal import DraftApplyJournalStorage
+from keenvpn.application.profile_switch import SWITCH_KEY
 from keenvpn.application.ports import DraftSessionStoreError, DraftStoreFailure, LockedDraftSession, StoreReason
 from keenvpn.domain.draft_session import (
     MAX_DRAFT_SIZE, DraftSession, DraftSessionError, DraftSessionErrorCode, StoredDraftSession, decode_draft_session,
@@ -75,6 +78,47 @@ class DraftSessionFiles(_DraftFile):
     """
 
     file_name = DRAFT_FILE_NAME
+
+    def __init__(self, directory: str, *, protected_directories: tuple[str, ...] = PROTECTED_DIRECTORIES,
+                 journal: DraftApplyJournalStorage | None = None) -> None:
+        super().__init__(directory, protected_directories=protected_directories)
+        self._journal = journal
+
+    def session_guard(self) -> Callable[[], bool]:
+        """Закрепить версию сессии или её отсутствие после закрытия."""
+        parent, name = self._location()
+        path = os.path.join(parent, name, self.file_name)
+        version = file_version(path)
+        return lambda: file_version(path) == version
+
+    def protects_switch(self, journal: DraftApplyJournalStorage) -> bool:
+        """Редактирование защищено тем же журналом, что и применение."""
+        return self._journal is not None and self._journal is journal
+
+    def _check_edit(self, directory: int, expected_revision: str | None) -> None:
+        """Под блокировкой не дать уничтожить сессию, от которой зависит возврат."""
+        if self._journal is None:
+            if expected_revision is None:
+                return
+            stored = self._check_revision(directory, expected_revision)
+            if SWITCH_KEY not in stored.session.extra.names:
+                return
+        else:
+            try:
+                if self._journal.is_clear() is True:
+                    return
+            except Exception:
+                pass
+        self._raise(StoreFailure.UNAVAILABLE, StoreReason.READ_ONLY)
+
+    def _replace(self, directory: int, content: bytes, expected_revision: str | None, *,
+                 before_publish: Callable[[], bool] | None = None) -> None:
+        self._check_edit(directory, expected_revision)
+        super()._replace(directory, content, expected_revision, before_publish=before_publish)
+
+    def _unlink(self, directory: int, expected_revision: str) -> None:
+        self._check_edit(directory, expected_revision)
+        super()._unlink(directory, expected_revision)
 
     def _open_directory(self, parent: int, name: str, *, create: bool, sync_parent: bool = False) -> int | None:
         if not create:
@@ -167,7 +211,7 @@ class DraftSessionFiles(_DraftFile):
         """
         return self._read_file()
 
-    def create_draft(self, session: DraftSession) -> str:
+    def create_draft(self, session: DraftSession, *, before_publish: Callable[[], bool] | None = None) -> str:
         """Создать черновик, если его ещё нет, и вернуть ревизию.
 
         Модель проверяется до обращения к файловой системе: некорректная
@@ -175,7 +219,12 @@ class DraftSessionFiles(_DraftFile):
         с теми же байтами, — `draft_revision_conflict` без перезаписи;
         повреждённый файл — `invalid_stored_draft`.
         """
-        return self._write_file(encode_draft_session(session), None)
+        content = encode_draft_session(session)
+        if before_publish is None:
+            return self._write_file(content, None)
+        # _open_directory защищает первый mkdir блокировкой DATA. После
+        # него у добавления профиля и публикации сессии общая блокировка каталога.
+        return self._write_file(content, None, before_publish=before_publish)
 
     def remove_draft(self, expected_revision: str) -> None:
         """Удалить файл сессии с этой ревизией; собственный каталог остаётся.

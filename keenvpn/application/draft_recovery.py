@@ -13,11 +13,12 @@ from keenvpn.application.draft_journal import (
     DRAFT_JOURNAL_SCHEMA_VERSION, DraftApplyJournalStorage, DraftJournal, DraftJournalBusy, DraftJournalReader,
     DraftJournalStatus, DraftStage, PendingJournal, StageDirection,
 )
-from keenvpn.application.draft_journal_steps import DraftJournalFileSource, _check_pinned_state, _check_sources
+from keenvpn.application.draft_journal_steps import DraftJournalFileSource, ProfileCheck, _check_pinned_state, _check_sources
 from keenvpn.application.draft_rollback import _Plan, _compensate_draft, _resume
 from keenvpn.application.draft_session import read_stored_draft, store_error_detail
 from keenvpn.application.ports import DraftSessionReader, DraftStoreFailure
 from keenvpn.application.source_baseline import compare_baseline
+from keenvpn.application.profile_switch import ProfileReturn, SwitchPlan, SwitchRuntime
 from keenvpn.domain.config_document import parse_strict_json_object
 from keenvpn.domain.draft_session import StoredDraftSession, valid_draft_id
 from keenvpn.domain.manager_metadata import metadata_revision, valid_metadata_revision
@@ -37,6 +38,7 @@ class RecoveryState(StrEnum):
     SESSION = "session"
     PENDING = "pending"
     READ_ONLY = "read_only"
+    PROFILE_CONTROL = "profile_control"
     EVIDENCE = "evidence"
     CONFLICT = "conflict"
     CHECK_FAILED = "check_failed"
@@ -55,6 +57,7 @@ class RecoveryView:
     returned: int = 0
     last_stage: DraftStage | None = None
     returning: bool = False
+    profile_switch: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +67,7 @@ class RecoveryPreview:
     _operation: str = field(repr=False)
     _revision: str = field(repr=False)
     _journal: str = field(repr=False)
+    profile_switch: bool = False
 
 
 type _Lock = Callable[[], AbstractContextManager[DraftSessionReader | None]]
@@ -105,7 +109,9 @@ def _describe(record: PendingJournal) -> RecoveryView:
         state = RecoveryState.UNNUMBERED
     else:
         state = RecoveryState.PENDING
-    return RecoveryView(state, applied, len(changes) - applied, stage, returning)
+    if "profile_switch" in doc and doc["profile_switch"] is not True:
+        return RecoveryView(RecoveryState.JOURNAL)
+    return RecoveryView(state, applied, len(changes) - applied, stage, returning, "profile_switch" in doc)
 
 
 def _session(reader: DraftSessionReader | None, record: PendingJournal) -> StoredDraftSession | None:
@@ -148,7 +154,11 @@ class InspectDraftRecoveryHandler:
         return self._locked(lambda _reader, _record, _stored, view: view)
 
     def prepare(self) -> RecoveryView | RecoveryPreview:
-        return self._locked(lambda _reader, _record, _stored, view: replace(view, state=RecoveryState.READ_ONLY))
+        def unavailable(_reader, _record, stored, view):
+            state = RecoveryState.PROFILE_CONTROL if view.profile_switch else RecoveryState.READ_ONLY
+            return replace(view, state=state)
+
+        return self._locked(unavailable)
 
     def confirm(self, preview: RecoveryPreview) -> RecoveryView:
         return RecoveryView(RecoveryState.READ_ONLY)
@@ -157,6 +167,7 @@ class InspectDraftRecoveryHandler:
 def _check_current_files(
     files: DraftJournalFileSource, journal: DraftJournal, plan: _Plan,
     storage: DraftBackupStorage, revision: Callable[[], FileStepFailure | None],
+    profile: ProfileCheck | None = None,
 ) -> bool:
     """Проверить промежуточный снимок и последние публикации до любого изменения журнала."""
     expected = {source: plan.original.current_fingerprint(source) for source in BaselineSource}
@@ -171,22 +182,25 @@ def _check_current_files(
         expected[source] = fingerprint_after_file(expected[source], change)
         publications[change.target] = event.publication
     return _check_pinned_state(
-        storage, plan.backup, journal, lambda: _check_sources(files, expected, publications, plan.backup),
-        lambda: None, revision,
+        storage, plan.backup, journal,
+        lambda: _check_sources(files, expected, publications, plan.backup),
+        lambda: None, revision, profile=profile,
     ) is None
 
 
 class DraftRecoveryHandler(InspectDraftRecoveryHandler):
-    """Разрешена только точечная компенсация пробельных правок существующих частей."""
+    """Точечная компенсация файлов и отдельно подтверждённого переключения профиля."""
 
     def __init__(
         self, lock: _Lock, journals: DraftApplyJournalStorage, files: DraftJournalFileSource,
-        storage: DraftBackupStorage, ready: _Verify, check_original: CheckOriginal,
+        storage: DraftBackupStorage, ready: _Verify, check_original: CheckOriginal, *,
+        switches: SwitchRuntime | None = None, profile_guard: Callable[[SwitchPlan], _Verify] | None = None,
     ) -> None:
         super().__init__(lock, journals)
         self._journals: DraftApplyJournalStorage = journals
         self._files, self._storage = files, storage
         self._ready, self._check_original = ready, check_original
+        self._switches, self._profile_guard = switches, profile_guard
         self._offered: RecoveryPreview | None = None
 
     def prepare(self) -> RecoveryView | RecoveryPreview:
@@ -224,12 +238,20 @@ class DraftRecoveryHandler(InspectDraftRecoveryHandler):
             or record.journal_revision != confirmed._journal
         ):
             return replace(view, state=RecoveryState.STALE)
+        if view.profile_switch and (self._switches is None or self._profile_guard is None):
+            return replace(view, state=RecoveryState.PROFILE_CONTROL)
         if self._ready() is not True:
             return replace(view, state=RecoveryState.READ_ONLY)
         try:
+            switch = returning = None
+            if view.profile_switch:
+                switch = self._switches.match(stored, recovering=True)
+                if switch is None:
+                    return replace(view, state=RecoveryState.CONFLICT)
+                returning = ProfileReturn(self._switches, switch)
             journal, plan = _resume(
                 stored, self._storage, self._journals, record.operation_id,
-                record.journal_revision, recover_files=True,
+                record.journal_revision, recover_files=True, profile_switch=switch is not None,
             )
         except DraftJournalBusy:
             return replace(view, state=RecoveryState.BUSY)
@@ -241,8 +263,15 @@ class DraftRecoveryHandler(InspectDraftRecoveryHandler):
                 return FileStepFailure.CONFLICT
             return None
 
-        def current() -> bool:
-            return self._ready() is True and _check_current_files(self._files, journal, plan, self._storage, revision)
+        def guard() -> _Verify:
+            return self._profile_guard(switch)
+
+        def current(*, final: bool = False) -> bool:
+            profile = (guard, dependencies if final else returning.ready) if returning else None
+            return (self._ready() is True
+                    and (switch is None or self._files.profile_files_private(switch.private_parts, plan.backup) is True)
+                    and (returning is None or returning.ready())
+                    and _check_current_files(self._files, journal, plan, self._storage, revision, profile))
 
         if not current():
             return replace(view, state=RecoveryState.CONFLICT)
@@ -254,26 +283,30 @@ class DraftRecoveryHandler(InspectDraftRecoveryHandler):
         parts = sorted(plan.original.sources[BaselineSource.XRAY_CONFIGS])
         positions = {name: index for index, name in enumerate(parts)}
         diff = DraftDiffView(tuple(
-            DiffEntry(BaselineSource.XRAY_CONFIGS, "representation", DiffOperation.CHANGED, positions[item.target.part])
+            DiffEntry(BaselineSource.XRAY_CONFIGS, "part" if switch else "representation",
+                      DiffOperation.CHANGED, positions[item.target.part])
             for item in reversed(plan.files[:view.applied - view.returned])
         ))
         preview = RecoveryPreview(replace(view, state=RecoveryState.READY), diff, record.operation_id,
-                                  record.draft_revision, record.journal_revision)
+                                  record.draft_revision, record.journal_revision, switch is not None)
         if confirmed is None:
             return preview
         if preview != confirmed:
             return replace(view, state=RecoveryState.STALE)
 
         def dependencies() -> bool:
-            return assets() is True and self._ready() is True
+            return (self._ready() is True
+                    and (switch is None or self._files.profile_files_private(switch.private_parts, plan.backup) is True)
+                    and assets() is True and (returning is None or returning.ready()))
 
         def restored() -> bool:
             return (dependencies() and compare_baseline(self._files, stored.session.baseline) is None
-                    and revision() is None)
+                    and revision() is None and (returning is None or (returning.verify() and dependencies())))
 
         verify_return = _compensate_draft(
             stored, plan.backup, journal, self._files, self._storage, revision, None, None, None,
             verify_restored=restored, saved_plan=plan, check_dependencies=dependencies,
+            restore_profile=returning.restore if returning else None, profile_guard=guard if returning else None,
         )
         if verify_return is None:
             journal.persist(DraftJournalStatus.RECOVERY_REQUIRED)
@@ -283,13 +316,13 @@ class DraftRecoveryHandler(InspectDraftRecoveryHandler):
         status = DraftJournalStatus.COMPENSATED
         if not journal.pending_check and not journal.persist(status, pending_check=True):
             return self._unconfirmed(record)
-        if not restored() or not current():
+        if not restored() or not current(final=True):
             return self._unconfirmed(record)
         # За время закрепления итога в обход блокировки могли заменить
         # возвращённый файл или удалить копию. Не трогать чужую версию
         # журнала даже при попытке зафиксировать поздний отказ.
         def confirmed_return() -> bool:
-            return self._journals.is_clear() is True and restored() and current()
+            return self._journals.is_clear() is True and restored() and current(final=True)
 
         if journal.finish(status, confirmed_return) is not DraftJournalStatus.COMPENSATED:
             return self._unconfirmed(record)

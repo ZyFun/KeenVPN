@@ -33,6 +33,8 @@ _MARK = {
     UnavailableReason.DRAFT_APPLY_NOT_CONNECTED: "запись не подключена",
     UnavailableReason.DRAFT_APPLY_XRAY_UNAVAILABLE: "проверка Xray недоступна",
     UnavailableReason.DRAFT_APPLY_PERMISSIONS: "нет доступа на запись",
+    UnavailableReason.PROFILE_EDIT_UNAVAILABLE: "адаптер не поддерживает сверку",
+    UnavailableReason.PROFILE_EDIT_DISABLED: "только чтение, нужен --edit-profile",
     UnavailableReason.PROFILE_CONTROL: "нет проверенного управления",
     UnavailableReason.PROFILE_READ_ONLY: "только чтение, нужен --add-profile",
     UnavailableReason.PROFILE_PERMISSIONS: "запись на DATA недоступна",
@@ -216,6 +218,9 @@ def _item_line(item: MenuItem) -> str:
     return f"{item.number}. {item.title}" + (f" ({reason})" if reason else "")
 
 
+_JOINERS = frozenset(("\u200c", "\u200d"))
+
+
 class InteractiveMenu:
     """Состояние одного экрана TTY. Выбор и поиск использует общий MenuNavigator."""
 
@@ -306,6 +311,8 @@ class InteractiveMenu:
             self._report_page = 0
             return
         if self._report or self._question:
+            if isinstance(self._question, ConfirmationRequest) and self._question.cancel:
+                self._question.cancel()
             self._report = ()
             self._question = self._retry = None
             return
@@ -319,6 +326,19 @@ class InteractiveMenu:
         brief, sections = report_layout(action_id, lines)
         self._report = ((title, brief), *sections)
         self._report_page = self._scroll = 0
+
+    def _card_action(self, level: CardLevel) -> None:
+        self._reset_page()
+        self._technical_card = False
+        result = level.entry.action()
+        if isinstance(result, ValueRequest):
+            self.navigator.open_input("Правка библиотеки", result)
+        elif isinstance(result, ConfirmationRequest):
+            self._question = result
+            self._seen_rows = 0
+            self._options_seen = False
+        else:
+            self._show_report(level.title, result)
 
     def _open(self, number: int) -> None:
         level = self.navigator.current
@@ -357,6 +377,9 @@ class InteractiveMenu:
                 self._show_report(selected.item.title, result, selected.action_id)
         else:
             self._positions[self.navigator.depth - 1] = number
+            if (selected.kind is SelectionKind.OPENED and level.source.choose_action
+                    and selected.entry.action is not None):
+                self._card_action(self.navigator.current)
         if self.navigator.depth:
             self._header_lines = None
 
@@ -375,9 +398,15 @@ class InteractiveMenu:
         self._reset_page()
         if value == "2":
             if isinstance(question, ConfirmationRequest):
-                self._show_report("Результат действия", question.accept())
+                result = question.accept()
+                if isinstance(self.navigator.current, CardLevel):
+                    while isinstance(self.navigator.current, (CardLevel, ListLevel)):
+                        self._back()
+                self._show_report("Результат действия", result)
             else:
                 self.finished = True
+        elif isinstance(question, ConfirmationRequest) and question.cancel:
+            question.cancel()
 
     def _edit(self, key: str) -> None:
         level = self.navigator.current
@@ -395,7 +424,7 @@ class InteractiveMenu:
             self._overlong = False
             if self._invalid_secret:
                 self._invalid_secret = False
-                self._notice = "Недопустимый символ. Введите ссылку заново."
+                self._notice = "Недопустимый символ. Повторите ввод."
             elif overflow:
                 self._notice = LINE_TOO_LONG
             elif self._searching:
@@ -412,14 +441,16 @@ class InteractiveMenu:
             else:
                 self._back()
                 result = level.request.submit(value)
-                if isinstance(result, ConfirmationRequest):
+                if isinstance(result, ValueRequest):
+                    self.navigator.open_input(level.title, result)
+                elif isinstance(result, ConfirmationRequest):
                     self._question = result
                     self._seen_rows = 0
                     self._options_seen = False
                 else:
                     self._retry = level
                     self._show_report(level.title, result, self._action_id)
-        elif len(key) == 1 and key.isprintable():
+        elif len(key) == 1 and (key.isprintable() or secret and level.request.allow_joiners and key in _JOINERS):
             if len(self._text) < MAX_INPUT_LENGTH and not self._overlong:
                 self._text += key
             else:
@@ -431,7 +462,14 @@ class InteractiveMenu:
         """Обработать клавишу или печатный символ; неподдерживаемая последовательность инертна."""
         if self.finished:
             return
+        if key in _JOINERS:
+            level = self.navigator.current
+            if not (isinstance(level, InputLevel) and level.request.secret and level.request.allow_joiners):
+                key = "invalid_input"
         if key == "eof":
+            if isinstance(self._question, ConfirmationRequest) and self._question.cancel:
+                self._question.cancel()
+                self._question = None
             if isinstance(self._question, ExitNotice):
                 self.finished = True
                 self.exit_lines = [*self._question.lines, INPUT_ENDED]
@@ -448,6 +486,11 @@ class InteractiveMenu:
                 self.navigator.back()
             self._header_lines = None
             return
+        if (isinstance(level, InputLevel) and not level.request.secret
+                and key in ("up", "down", "page_up", "page_down")):
+            step = self._page if key.startswith("page_") else 1
+            self._scroll = max(0, self._scroll + (step if key.endswith("down") else -step))
+            return
         if self._searching or isinstance(level, InputLevel):
             self._edit(key)
             return
@@ -455,7 +498,7 @@ class InteractiveMenu:
             self._report_page = (self._report_page + 1) % len(self._report)
             self._reset_page()
             return
-        if key == "tab" and isinstance(level, CardLevel) and level.entry.preview:
+        if key == "tab" and not self._report and not self._question and isinstance(level, CardLevel) and level.entry.preview:
             self._technical_card = not self._technical_card
             self._reset_page()
             return
@@ -535,6 +578,8 @@ class InteractiveMenu:
             self._answer(value)
         elif value == "0":
             self._back()
+        elif isinstance(level, CardLevel) and not self._report and value == "3" and level.entry.action:
+            self._card_action(level)
         elif self._report or isinstance(level, CardLevel):
             if not value:
                 self._back()
@@ -767,6 +812,8 @@ class InteractiveMenu:
                 footer += " · R повторить ввод"
         if isinstance(level, InputLevel) or self._searching:
             footer = f"Введено символов: {len(self._text)} · Enter подтвердить · Esc отменить"
+        if isinstance(level, InputLevel):
+            footer = "↑↓ прокрутка · " + footer
         if isinstance(level, InputLevel) and level.request.secret:
             footer = "Ввод скрыт · Enter проверить · Esc отменить"
         if self._question:
@@ -852,7 +899,7 @@ class _Keys:
             text = data[:-len(end)].decode(self.encoding)
         except UnicodeDecodeError:
             return "invalid_input"
-        return tuple(text) if text.isprintable() else "invalid_input"
+        return tuple(text) if text and all(ch.isprintable() or ch in _JOINERS for ch in text) else "invalid_input"
 
     def discard_tail(self, timeout: float) -> bool:
         """Пропустить ранний ответ, сохраняя границы вставки и завершение ввода."""
@@ -911,7 +958,7 @@ class _Keys:
             return "invalid_input"
         if not text:
             return None
-        return text if text.isprintable() else "invalid_input"
+        return text if text.isprintable() or text in _JOINERS else "invalid_input"
 
 
 def can_use_terminal(stdin: TextInput, stdout: TextOutput) -> bool:
@@ -991,7 +1038,8 @@ def run_interactive(
                 if frame != previous or size != geometry:
                     level = session.navigator.current
                     protect = (isinstance(level, InputLevel) and level.request.secret) or (
-                        bracketed and session._question is not None
+                        isinstance(session._question, ConfirmationRequest)
+                        and (bracketed or session._question.require_review)
                     )
                     mode = ""
                     if protect != bracketed:
@@ -1018,16 +1066,19 @@ def run_interactive(
                 event = "invalid_input"
             if event is not None:
                 level = session.navigator.current
+                previous_question = session._question
                 session.key(event)
-                if isinstance(level, InputLevel) and level.request.secret:
-                    if event == "enter" and session._question:
-                        # Для терминала без разметки вставок отделяем хвост до показа вопроса.
-                        first_preview = True
-                        if not keys.discard_tail(0.09):
-                            session.key("eof")
-                    elif len(event) == 1 or event == "backspace":
-                        # Ни содержимое, ни длина скрытой строки не меняют кадр.
-                        continue
+                secret = isinstance(level, InputLevel) and level.request.secret
+                if (isinstance(session._question, ConfirmationRequest)
+                        and session._question is not previous_question
+                        and (secret or session._question.require_review)):
+                    # Не принимать хвост команды как ответ на ещё не показанный вопрос.
+                    first_preview = True
+                    if not keys.discard_tail(0.09):
+                        session.key("eof")
+                elif secret and (len(event) == 1 or event == "backspace"):
+                    # Ни содержимое, ни длина скрытой строки не меняют кадр.
+                    continue
                 dirty = True
     for line in session.exit_lines:
         stdout.write(_safe(line) + "\n")

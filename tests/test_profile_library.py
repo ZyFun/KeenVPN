@@ -489,7 +489,8 @@ class ProfileLibraryTests(LibraryFixture):
             self.assertEqual(self.refused(preview).code, "profile_write_unconfirmed")
         self.assertIsNotNone(self.library.get_profile(UUID(path.stem)))
         preview = self.prepare()
-        with patch.object(self.library, "get_profile", return_value=None) as read:
+        with patch.object(self.library, "_get_profile_locked", return_value=None) as read:
             self.assertEqual(self.refused(preview).code, "profile_write_unconfirmed")
-            read.assert_called_once_with(UUID(preview.profile.profile_id))
+            read.assert_called_once()
+            self.assertEqual(read.call_args.args[1], UUID(preview.profile.profile_id))
         self.assertEqual(len(self.handler.inspect().data.profiles), 2)

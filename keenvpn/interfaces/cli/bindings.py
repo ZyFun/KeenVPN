@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from keenvpn.application.contract import ErrorDetail
 from keenvpn.application.draft_recovery import InspectDraftRecoveryHandler
+from keenvpn.application.profile_edit import ProfileEditHandler
 from keenvpn.application.profile_library import ProfileLibrary
 from keenvpn.application.profile_preparation import ConnectionProfileFactory
 from keenvpn.application.ports import (
@@ -53,6 +54,8 @@ class MenuSources:
     storage_error: ErrorDetail | None = None
     """Безопасная причина неподключённых хранилищ при неподтверждённом размещении DATA."""
     profiles: ProfileLibrary | None = None
+    editor: ProfileEditHandler | None = None
+    edit_profile: bool = False
     profile_factory: ConnectionProfileFactory | None = None
     """Добавление разрешено только с отдельно подключённой фабрикой и закрытым вводом."""
     profile_unavailable: UnavailableReason = UnavailableReason.PROFILE_READ_ONLY

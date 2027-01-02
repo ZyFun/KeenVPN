@@ -53,6 +53,7 @@ python3 -I -S -B scripts/audit_entware.py /path/to/Packages /path/to/ipk-directo
 python3 -I -S -B scripts/vpn_menu.py
 python3 -I -S -B scripts/vpn_menu.py --read-router
 python3 -I -S -B scripts/vpn_menu.py --add-profile
+python3 -I -S -B scripts/vpn_menu.py --edit-profile
 python3 -I -S -B scripts/vpn_setup.py
 ```
 
@@ -60,6 +61,12 @@ python3 -I -S -B scripts/vpn_setup.py
 в пункте 3 → 2. Введите ссылку только в закрытом поле. После подтверждения
 профиль сохраняется в приватной библиотеке без включения. Для проверки
 откройте 3 → 1 в новом сеансе `vpn-menu --read-router` и найдите UUID.
+
+В режиме `vpn-menu --edit-profile` откройте 3 → 3 для
+[правки профиля и сверки с Xray](docs/cli-menu.md#правка-профиля-и-сверка-с-xray).
+В 3 → 1 видны расхождения. Каждую правку, первый импорт и каждое последующее
+обновление из Xray подтвердите отдельно. Запись меняет только библиотеку на DATA.
+
 [Выбор одиночного профиля](docs/cli-menu.md#выбор-одиночного-профиля)
 в 3 → 5 проверен в локальной сборке с управляемыми адаптерами.
 Штатное меню не подключает контроллер и не переключает трафик.

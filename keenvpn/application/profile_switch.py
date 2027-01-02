@@ -17,7 +17,7 @@ from keenvpn.application.draft_watchdog import (
     AccessPrompt, ChangeProfile, DraftWatchdogPort, ProfileTransition, valid_timeout,
 )
 from keenvpn.application.ports import DraftApplyLock, DraftSessionStore
-from keenvpn.application.profile_library import ProfileLibrary, checked_library_snapshot
+from keenvpn.application.profile_library import LibrarySnapshot, ProfileLibrary, checked_library_snapshot
 from keenvpn.application.source_baseline import capture_baseline, compare_baseline
 from keenvpn.domain.draft_candidate_state import build_draft_candidate
 from keenvpn.domain.draft_session import DraftSession, StoredDraftSession, draft_revision, encode_draft_session
@@ -104,6 +104,14 @@ class ProfileAssignment:
     configured: UUID
     bound: tuple[UUID, ...]
     selected: UUID | None
+
+
+@runtime_checkable
+class SnapshotAssignment(Protocol):
+    """Сверка привязок по готовому снимку без повторного захвата блокировки библиотеки."""
+
+    def confirmed_assignment(self, config: XrayConfigSet, snapshot: LibrarySnapshot
+                             ) -> tuple[ProfileRoute, dict[UUID, tuple[str, ...]], str]: ...
 
 
 class ProfileEngine(Protocol):

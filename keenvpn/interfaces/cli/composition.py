@@ -25,6 +25,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from keenvpn.adapters.geo_category_files import GeoCategoryFiles
+from keenvpn.adapters.xray_profile_reader import XrayProfileReader
 from keenvpn.adapters.protocols import bundled_protocols
 from keenvpn.adapters.router_sources import (
     GeoCandidateFiles, GeoDatabaseFiles, KeeneticHotspotRuntimeRci, KeeneticHotspotSettingsRci, KeeneticPoliciesRci,
@@ -37,7 +38,10 @@ from keenvpn.application.contract import ErrorDetail, OperationIdFactory, new_op
 from keenvpn.application.draft_recovery import InspectDraftRecoveryHandler
 from keenvpn.application.keenetic_state import InspectKeeneticStateHandler
 from keenvpn.application.ports import StoreReason
+from keenvpn.application.profile_edit import ProfileEditHandler
 from keenvpn.application.profile_library import LibraryFailure
+from keenvpn.application.profile_reconciliation import EditableLibrary
+from keenvpn.application.profile_switch import SnapshotAssignment
 from keenvpn.application.profile_preparation import ConnectionProfileFactory
 from keenvpn.application.proxy_config import InspectProxyConfigHandler
 from keenvpn.application.saved_draft_apply import ApplySavedDraftHandler
@@ -63,7 +67,7 @@ def default_sources() -> MenuSources:
     return MenuSources()
 
 
-def router_sources(*, apply_draft: bool = False, add_profile: bool = False) -> MenuSources:
+def router_sources(*, apply_draft: bool = False, add_profile: bool = False, edit_profile: bool = False) -> MenuSources:
     """Источники роутера. Запись подключается только для явно запрошенного режима.
 
     Подключаются файлы Entware, процесс Xray и локальный RCI.
@@ -75,7 +79,7 @@ def router_sources(*, apply_draft: bool = False, add_profile: bool = False) -> M
     либо исходных файлов перед возвратом из 2 → 5.
     """
     placement = StoragePlacementFiles()
-    stores = (connect_router_manager_files(placement, add_profile=True) if add_profile
+    stores = (connect_router_manager_files(placement, add_profile=True) if add_profile or edit_profile
               else connect_router_manager_files(placement))
     # Необязательные зависимости runner не должны ломать остальные пункты
     # меню. Проверки платформы и полномочий выполняет сам порт перед запуском.
@@ -98,11 +102,13 @@ def router_sources(*, apply_draft: bool = False, add_profile: bool = False) -> M
     )
     if stores.profiles is None:
         sources = replace(sources, profile_unavailable=UnavailableReason.STORAGE_NOT_CONFIRMED)
-    if add_profile:
+    if add_profile or edit_profile:
         if stores.profiles is None:
             return sources
         problem = stores.profiles.write_error()
         if problem is None:
+            if edit_profile:
+                return replace(sources, edit_profile=True)
             return replace(sources, profile_factory=ConnectionProfileFactory(bundled_protocols()))
         if problem.failure is LibraryFailure.ATOMIC_UNAVAILABLE:
             reason = UnavailableReason.PROFILE_ATOMIC_UNAVAILABLE
@@ -171,6 +177,13 @@ def assemble_main_menu(
     sources: MenuSources | None = None, *, operation_ids: OperationIdFactory = new_operation_id,
 ) -> MenuAssembly:
     """Собрать главное меню `vpn-menu` с шапкой сводки состояния и проверкой выхода для переданных источников."""
+    if (type(sources) is MenuSources and isinstance(sources.profiles, EditableLibrary)
+            and sources.editor is None):
+        selection = sources.draft_apply.profile_selection if sources.draft_apply else None
+        engine = selection.runtime.engine if selection and selection.runtime.library is sources.profiles else None
+        if engine is None or isinstance(engine, SnapshotAssignment):
+            reader = XrayProfileReader(sources.xray, engine)
+            sources = replace(sources, editor=ProfileEditHandler(sources.profiles, reader))
     states, actions, header, exit_check = _bindings(default_sources() if sources is None else sources, operation_ids)
     if sources is not None:
         handler = sources.draft_apply.recovery if sources.draft_apply is not None else sources.draft_inspection
@@ -180,7 +193,17 @@ def assemble_main_menu(
             header = recovery.with_notice(header, handler)
         elif sources.storage_error is not None:
             states["wizard.resume"] = UnavailableReason.STORAGE_NOT_CONFIRMED
-    return MenuAssembly(build_main_menu(states), MappingProxyType(actions), header, exit_check)
+    menu = build_main_menu(states)
+    if sources is not None and sources.editor is not None:
+        def refresh() -> None:
+            sources.editor.inspect()
+
+        refresh()
+        menu = replace(menu, items=tuple(
+            replace(item, submenu=replace(item.submenu, on_enter=refresh)) if item.number == 3 else item
+            for item in menu.items
+        ))
+    return MenuAssembly(menu, MappingProxyType(actions), header, exit_check)
 
 
 def assemble_setup_menu(

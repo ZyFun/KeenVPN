@@ -11,18 +11,21 @@ from keenvpn.application.proxy_connections import (
     BalancerConnectionView, ConnectionsView, InspectConnections, InspectConnectionsHandler,
     OutboundConnectionView,
 )
+from keenvpn.application.profile_reconciliation import Difference
 from keenvpn.interfaces.cli.bindings import MenuSources, SectionActions
 from keenvpn.interfaces.cli.menu import (
-    ConfirmationRequest, ListEntry, MAX_ITEM_NUMBER, MenuList, UnavailableReason, ValueRequest,
+    REASON_MESSAGES, ConfirmationRequest, ListEntry, MAX_ITEM_NUMBER, MenuList, UnavailableReason, ValueRequest,
 )
 from keenvpn.interfaces.cli.presentation import (
     INDENT, xray_position, count, HIDDEN, identifier, known_value, present_error, present_result,
 )
 
+from keenvpn.interfaces.cli.sections.profile_edit import confirmation, with_edit
 from keenvpn.interfaces.cli.sections.draft import present_draft_diff
 
 
 ACTION_CAPTIONS = {
+    "connections.edit": "Правка профиля или перенос из Xray в библиотеку с подтверждением.",
     "connections.select_group": "Выбор одного UUID для черновика. Группа не меняется.",
     "connections.list": "Библиотека DATA и конфигурация Xray. Доступны поиск и карточки.",
     "connections.add_link": "Закрытый ввод и проверка ссылки. Сохранение в библиотеку без включения.",
@@ -37,7 +40,7 @@ SELECTORS_PER_LINE = 10
 """Сколько селекторов балансировщика в строке карточки; селектор после фильтра не длиннее 64 символов."""
 
 CONNECTIONS_NOTE = (
-    "Адреса серверов, порты, идентификаторы, пароли, SNI, пути и ссылки не читаются и не показываются; "
+    "Адреса серверов, порты, идентификаторы, пароли, SNI, пути и ссылки не показываются; "
     "разбор ссылок не выполняется."
 )
 
@@ -142,19 +145,22 @@ def present_connections(view: ConnectionsView, *, reserved_profiles: int = 0) ->
                     summary=tuple(summary), split_preview=False)
 
 
-def _profile_entry(number: int, profile: ConnectionProfileView, assignment: ProfileAssignment | None) -> ListEntry:
+def _profile_entry(number: int, profile: ConnectionProfileView, assignment: ProfileAssignment | None,
+                   state: Difference | None) -> ListEntry:
     uid, protocol = identifier(profile.profile_id), identifier(profile.protocol)
     brief = f"Библиотека · {protocol} · {uid}"
-    configured = "Привязки к Xray нет в данных библиотеки. Назначение неизвестно."
+    configured = "Назначение в Xray неизвестно."
     selected = "Фактический выбор контроллера неизвестен."
     if assignment is not None:
-        configured = "Привязки к Xray нет."
+        configured = "Профиль не назначен основным."
         if uid == str(assignment.configured):
             configured = "Назначен в конфигурации Xray."
         elif any(uid == str(key) for key in assignment.bound):
             configured = "Есть выходы Xray без назначения основным."
         if assignment.selected is not None:
             selected = "Контроллер выбрал этот профиль." if uid == str(assignment.selected) else "Контроллер выбрал другой профиль."
+    if state is Difference.UNBOUND:
+        configured = state.value
     card = (
         "Библиотека DATA · сохранённый профиль", f"UUID: {uid}",
         f"Протокол: {protocol} · версия: {count(profile.format_version)}",
@@ -165,7 +171,11 @@ def _profile_entry(number: int, profile: ConnectionProfileView, assignment: Prof
 
 
 def _list(connections: InspectConnectionsHandler | None, profiles: ProfileLibraryHandler | None,
-          *, missing_data: bool, selection: ProfileSwitchHandler | None) -> MenuList | list[str]:
+          *, missing_data: bool, selection: ProfileSwitchHandler | None, editor, reason, editing=False) -> MenuList | list[str]:
+    if editing:
+        recovery = editor.prepare_recovery()
+        if recovery is not None:
+            return confirmation(editor, recovery)
     xray = connections.execute(InspectConnections()) if connections else None
     if profiles is None:
         result = present_result(xray, present_connections)
@@ -180,23 +190,68 @@ def _list(connections: InspectConnectionsHandler | None, profiles: ProfileLibrar
         total_xray = len(xray.data.connections)
         listing = present_connections(xray.data, reserved_profiles=len(items))
     else:
-        notice = ("Источники Xray не подключены.",) if xray is None else tuple(present_error(xray.error))
+        notice = ("Не все источники Xray и XKeen подключены.",) if xray is None else tuple(present_error(xray.error))
         listing = MenuList(CONNECTIONS_LIST_TITLE, CONNECTIONS_ITEM_NAME, notice, (),
-                           summary=("Конфигурация Xray недоступна.",), split_preview=False)
+                           summary=("Общая сводка Xray и XKeen недоступна. Подробности — i.",), split_preview=False)
+
+    def unavailable(error: ErrorDetail):
+        if editing:
+            return present_error(error)
+        # При отказе второго чтения не резервируем место для недоступных записей DATA.
+        available = present_connections(xray.data) if xray is not None and xray.succeeded else listing
+        return replace(available, header=(*available.header, *present_error(error)),
+                       summary=(*available.summary, "Библиотека недоступна. Подробности — i."))
+
     if not library.succeeded:
-        return replace(listing, header=(*listing.header, *present_error(library.error)),
-                       summary=(*listing.summary, "Библиотека недоступна. Подробности — i."))
+        return unavailable(library.error)
     assignment = selection.assignment() if selection is not None else None
     selected = ("Выбор контроллера неизвестен." if assignment is None or assignment.selected is None
                 else f"Контроллер выбрал {assignment.selected}.")
     summary = (f"Профилей в библиотеке: {len(items)} · {selected}",)
     entries = listing.entries
-    saved = tuple(_profile_entry(n, item, assignment) for n, item in enumerate(items[:MAX_ITEM_NUMBER], len(entries) + 1))
+    report = editor.inspect() if editor else None
+    if isinstance(report, ErrorDetail):
+        return unavailable(report)
+    if report is None:
+        summary += (REASON_MESSAGES[UnavailableReason.PROFILE_EDIT_UNAVAILABLE],)
+        saved = tuple(_profile_entry(n, item, assignment, None)
+                      for n, item in enumerate(items[:MAX_ITEM_NUMBER], len(entries) + 1))
+    else:
+        by_id = {str(item.profile_id): item for item in report.items if item.profile_id}
+        if set(by_id) != {p.profile_id for p in items}:
+            return ["Библиотека изменилась. Откройте список заново."]
+        if report.connected:
+            paths = {number: item for item in report.items for number in item.numbers}
+            if xray is not None and xray.succeeded:
+                if not editor.matches(connections.observed_parts):
+                    return ["Конфигурация изменилась. Откройте список заново."]
+            else:
+                # Отказ XKeen лишает нас общей сводки, но не отдельной сверки с Xray.
+                entries = tuple(ListEntry(n, f"Выход Xray № {n}", ("Выход Xray", f"Номер выхода: {n}"))
+                                for n in sorted(paths) if n <= MAX_ITEM_NUMBER - len(items))
+                summary += ("Сверка по отдельному снимку Xray.",)
+            visible_numbers = frozenset(entry.number for entry in entries)
+            entries = tuple(with_edit(entry, paths[entry.number], editor, reason, visible_numbers)
+                            if entry.number in paths and (not editing or paths[entry.number].profile_id is None)
+                            else entry for entry in entries)
+        else:
+            summary += ("Сверка с Xray недоступна. Проверьте источники.",)
+        if report.differences:
+            summary += (f"Расхождений или ограничений: {report.differences}. Подробности в карточках.",)
+        start = entries[-1].number + 1 if entries else 1
+        saved = tuple(with_edit(_profile_entry(n, item, assignment, by_id[item.profile_id].state),
+                                by_id[item.profile_id], editor, reason)
+                      for n, item in enumerate(items[:MAX_ITEM_NUMBER], start))
     if items and (len(saved) < len(items) or (total_xray is not None and len(entries) < total_xray)):
         shown = f"Показано из Xray: {len(entries)} из {total_xray}. " if total_xray is not None else ""
         summary += (f"{shown}Из библиотеки: {len(saved)} из {len(items)}.",)
-    return replace(listing, entries=entries + saved, header=(*listing.header, *summary),
-                   summary=(*listing.summary, *summary))
+    rows = entries + saved
+    if editing:
+        rows = tuple(row for row in rows if row.action)
+        if not rows:
+            return ["Нет профилей и доступных выходов для импорта.", *summary]
+    return replace(listing, entries=rows, header=(*listing.header, *summary),
+                   summary=(*listing.summary, *summary), choose_action=editing)
 
 
 def _add_link(sources: MenuSources, operation_ids: OperationIdFactory) -> ValueRequest:
@@ -258,7 +313,7 @@ def _select(handler: ProfileSwitchHandler) -> ValueRequest:
 
 def bind_actions(bindings: SectionActions, proxy: InspectProxyConfigHandler | None,
                  sources: MenuSources, operation_ids: OperationIdFactory) -> None:
-    """Чтение библиотеки и Xray независимо. Только явный режим разрешает добавление."""
+    """Читать источники независимо. Проверять разрешение для каждого вида записи."""
     connections = InspectConnectionsHandler(proxy, operation_ids=operation_ids) if proxy else None
     profiles = ProfileLibraryHandler(sources.profiles, operation_ids=operation_ids) if sources.profiles else None
     missing_data = sources.storage_error is not None or sources.profile_unavailable is UnavailableReason.STORAGE_NOT_CONFIRMED
@@ -272,8 +327,25 @@ def bind_actions(bindings: SectionActions, proxy: InspectProxyConfigHandler | No
             bindings["connections.select_group"] = UnavailableReason.PROFILE_CONTROL
     if missing_data:
         bindings["connections.select_group"] = UnavailableReason.STORAGE_NOT_CONFIRMED
+    disabled = None
+    if missing_data:
+        disabled = UnavailableReason.STORAGE_NOT_CONFIRMED
+    elif not profiles:
+        disabled = UnavailableReason.SOURCE_NOT_CONNECTED
+    elif sources.editor is None:
+        disabled = UnavailableReason.PROFILE_EDIT_UNAVAILABLE
+    elif not sources.edit_profile:
+        disabled = sources.profile_unavailable
+        if disabled is UnavailableReason.PROFILE_READ_ONLY:
+            disabled = UnavailableReason.PROFILE_EDIT_DISABLED
+
+    def listing(editing=False):
+        return _list(connections, profiles, missing_data=missing_data, selection=selection,
+                     editor=sources.editor, reason=REASON_MESSAGES.get(disabled), editing=editing)
+
     if connections or profiles:
-        bindings["connections.list"] = lambda: _list(connections, profiles, missing_data=missing_data, selection=selection)
+        bindings["connections.list"] = listing
+    bindings["connections.edit"] = disabled or (lambda: listing(True))
     if missing_data:
         bindings["connections.add_link"] = UnavailableReason.STORAGE_NOT_CONFIRMED
     elif profiles is not None:

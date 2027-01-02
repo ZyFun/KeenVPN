@@ -4,6 +4,7 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 import unittest
 from unittest.mock import patch
@@ -14,6 +15,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from keenvpn.adapters.draft_watchdog_process import PosixDraftWatchdog
 from keenvpn.adapters.router_manager_files import APPLY_JOURNAL_DIRECTORY, DRAFT_DIRECTORY
 from keenvpn.adapters.xray_profile_links import LinkIssue, PathFamily, XrayProfileBindings, inspect_profile_links
+from keenvpn.adapters.xray_profile_reader import XrayProfileReader
+from keenvpn.application.profile_edit import ProfileEditHandler
+from keenvpn.application.profile_reconciliation import Difference
 from keenvpn.adapters.xray_profile_switch import SingleProfileLayout, XrayProfileEngine
 from keenvpn.application.contract import ErrorDetail
 from keenvpn.application.draft_journal import DraftJournalStatus
@@ -1047,6 +1051,36 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual(count, 3)
         self.assertFalse(self.case.journal.is_clear())
 
+    def test_legacy_assignment_still_readable_without_snapshot_contract(self):
+        self.engine = SimpleNamespace(assignment=self.engine.assignment, plan=self.engine.plan)
+        self.reopen()
+        assembly = menu.assemble_main_menu(replace(self.case.sources, edit_profile=True))
+        listing = assembly.actions["connections.list"]()
+        active = next(row for row in listing.entries if str(self.first) in row.label)
+        self.assertIn("Назначен в конфигурации", active.label)
+        self.assertNotIn("connections.edit", assembly.actions)
+        self.assertIn("connections.select_group", assembly.actions)
+
+    def test_trusted_assignment_requires_explicit_baseline_and_fresh_control(self):
+        data = document()
+        for row in data["outbounds"][:2]:
+            row.pop("future")
+        self.install(data)
+        source = SimpleNamespace(current_xray_config=lambda: self.config)
+        reader = XrayProfileReader(source, self.engine)
+        editor = ProfileEditHandler(self.library, reader)
+        statuses = {item.profile_id: item for item in editor.inspect().items}
+        self.assertEqual(statuses[self.first].state, Difference.UNVERIFIED)
+        self.assertEqual(statuses[self.second].state, Difference.UNBOUND)
+        preview = editor.prepare_transfer(statuses[self.first])
+        self.layout = replace(self.layout, control_revision="changed")
+        error = editor.confirm(preview, confirmed=True)
+        self.assertEqual(error.code, "profile_revision_conflict")
+        self.assertEqual(error.reason, "profile_control_changed")
+        self.assertIn("управление", error.message)
+        self.assertEqual(error.conflicts, ())
+        self.assertEqual(self.library.snapshot(), self.snapshot)
+
     def test_separate_add_profile_cannot_invalidate_recovery(self):
         self._pending_addition("file")
 
@@ -1062,6 +1096,10 @@ class SwitchTests(unittest.TestCase):
         refused = separate.confirm(addition.data, confirmed=True)
         self.assertFalse(refused.succeeded)
         self.assertEqual(refused.error.code, "profile_recovery_pending")
+        editor = ProfileEditHandler(self.data.connect().profiles, XrayProfileReader(None))
+        item = next(row for row in editor.inspect().items if row.profile_id == self.first)
+        change = editor.prepare_edit(item, "name", "Изменение")
+        self.assertEqual(editor.confirm(change, confirmed=True).code, "profile_recovery_pending")
         self.assertEqual(self.library.snapshot(), self.snapshot)
         self.assert_session_frozen(discard=False)
         self.assert_session_frozen(discard=True)

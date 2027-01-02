@@ -32,6 +32,7 @@ class LibraryFailure(StrEnum):
     UNSAFE = "profile_library_unsafe"
     INVALID = "invalid_profile_library"
     BUSY = "profile_library_busy"
+    EDIT_PENDING = "profile_edit_pending"
     RECOVERY_PENDING = "profile_recovery_pending"
     CONFLICT = "profile_revision_conflict"
     WRITE_FAILED = "profile_write_failed"
@@ -43,9 +44,10 @@ _MESSAGES = {
     LibraryFailure.ATOMIC_UNAVAILABLE: "Недоступно атомарное переименование без замены файла.",
     LibraryFailure.UNSAFE: "Проверьте тип, владельца и права каталога и записей библиотеки.",
     LibraryFailure.INVALID: "Формат записи повреждён или не поддерживается. Проверьте библиотеку на DATA.",
-    LibraryFailure.RECOVERY_PENDING: "Добавление заблокировано. Сверьте журнал и возврат профиля в 2 → 5.",
+    LibraryFailure.EDIT_PENDING: "Правка библиотеки прервана. Проверьте возврат в 3 → 3 с --edit-profile.",
+    LibraryFailure.RECOVERY_PENDING: "Запись заблокирована. Сверьте журнал и возврат профиля в 2 → 5.",
     LibraryFailure.BUSY: "Другая операция удерживает блокировку.",
-    LibraryFailure.CONFLICT: "Библиотека изменена. Откройте список и заново проверьте добавление.",
+    LibraryFailure.CONFLICT: "Библиотека изменена. Откройте список и заново проверьте изменения.",
     LibraryFailure.WRITE_FAILED: "Не удалось сохранить профиль. Проверьте права и свободное место на DATA.",
     LibraryFailure.WRITE_UNCONFIRMED: "Сохранение не подтверждено. Сверьте UUID в 3 → 1 перед повтором.",
 }

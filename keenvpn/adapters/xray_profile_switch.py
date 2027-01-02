@@ -9,7 +9,7 @@ from uuid import UUID
 from keenvpn.adapters.xray_profile_links import (
     LinkIssue, PathFamily, PathReferences, XrayProfileBindings, inspect_profile_links,
 )
-from keenvpn.application.profile_library import ProfileLibrary, checked_library_snapshot
+from keenvpn.application.profile_library import LibrarySnapshot, ProfileLibrary, checked_library_snapshot
 from keenvpn.application.profile_switch import ProfileRoute, SwitchIssue, SwitchPlan
 from keenvpn.domain.config_document import ConfigDocument, parse_strict_json_object
 from keenvpn.domain.connection import SecretValue, TrojanConnection
@@ -185,9 +185,12 @@ class XrayProfileEngine:
         self._layout = layout
 
     def assignment(self, config: XrayConfigSet, library: ProfileLibrary) -> tuple[ProfileRoute, dict[UUID, tuple[str, ...]], str]:
+        return self.confirmed_assignment(config, checked_library_snapshot(library.snapshot()))
+
+    def confirmed_assignment(self, config: XrayConfigSet, snapshot: LibrarySnapshot):
+        """Сверить таблицу с переданным снимком, в том числе под общей блокировкой библиотеки."""
         revision = _revision(config)
         layout = self._layout(revision)
-        snapshot = checked_library_snapshot(library.snapshot())
         links = inspect_profile_links(layout.configured, snapshot, config, layout.bindings)
         if (type(layout) is not SingleProfileLayout or type(layout.control_revision) is not str
                 or not layout.control_revision or type(links) is not tuple or not links):

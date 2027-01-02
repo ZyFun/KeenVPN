@@ -227,6 +227,7 @@ class InspectConnectionsHandler:
         self, proxy: InspectProxyConfigHandler, *, operation_ids: OperationIdFactory = new_operation_id,
     ) -> None:
         self._proxy = proxy
+        self.observed_parts = None
         self._operation_ids = operation_ids
 
     def execute(self, command: InspectConnections) -> Result[ConnectionsView]:
@@ -238,7 +239,9 @@ class InspectConnectionsHandler:
         error = check_contract_version(command.contract_version)
         if error is not None:
             return failed(operation_id, name, error)
+        self.observed_parts = None
         models = self._proxy.read()
         if isinstance(models, ErrorDetail):
             return failed(operation_id, name, models)
+        self.observed_parts = tuple((part.name, part.sha256) for part in models.xray.parts)
         return succeeded(operation_id, name, ConnectionsView.from_config(XrayConfigView.from_config(models.xray)))

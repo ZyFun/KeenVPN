@@ -3,7 +3,7 @@
 Функции возвращают код завершения; потоки и аргументы процесса передаёт
 тонкий скрипт. `vpn-menu` принимает `--read-router` для чтения или
 `--apply-draft` для применения с подтверждением, `--add-profile` для добавления
-в библиотеку. `vpn-setup` аргументов не принимает.
+в библиотеку, `--edit-profile` для редактирования. `vpn-setup` аргументов не принимает.
 Неверные аргументы не повторяются в сообщении. Прерывание и непредвиденная
 ошибка завершаются фиксированным текстом без traceback: в нём могли бы
 оказаться пути и содержимое источников.
@@ -36,6 +36,7 @@ READ_ROUTER_FLAG = "--read-router"
 """
 APPLY_DRAFT_FLAG = "--apply-draft"
 ADD_PROFILE_FLAG = "--add-profile"
+EDIT_PROFILE_FLAG = "--edit-profile"
 
 Assembler = Callable[[], MenuAssembly]
 
@@ -75,16 +76,19 @@ def vpn_menu(argv: Sequence[str], stdin: TextInput, stdout: TextOutput, stderr: 
         sources = lambda: router_sources(apply_draft=True)
     elif arguments == (ADD_PROFILE_FLAG,):
         sources = lambda: router_sources(add_profile=True)
+    elif arguments == (EDIT_PROFILE_FLAG,):
+        sources = lambda: router_sources(edit_profile=True)
     elif not arguments:
         sources = default_sources
     else:
-        stderr.write(f"vpn-menu принимает один из флагов {READ_ROUTER_FLAG}, {APPLY_DRAFT_FLAG} или {ADD_PROFILE_FLAG}.\n")
+        stderr.write(f"vpn-menu принимает один из флагов {READ_ROUTER_FLAG}, {APPLY_DRAFT_FLAG}, {ADD_PROFILE_FLAG} или {EDIT_PROFILE_FLAG}.\n")
         return EXIT_USAGE
 
     def assemble_lines() -> MenuAssembly:
         connected = sources()
-        if connected.profile_factory is not None:
-            connected = replace(connected, profile_factory=None, profile_unavailable=UnavailableReason.SECRET_INPUT_REQUIRED)
+        if connected.profile_factory is not None or connected.edit_profile:
+            connected = replace(connected, profile_factory=None, edit_profile=False,
+                                profile_unavailable=UnavailableReason.SECRET_INPUT_REQUIRED)
         return assemble_main_menu(connected)
 
     return _run(assemble_lines, stdin, stdout, stderr, interactive=True,

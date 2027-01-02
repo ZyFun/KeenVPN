@@ -54,6 +54,8 @@ class UnavailableReason(StrEnum):
     DRAFT_APPLY_NOT_CONNECTED = "draft_apply_not_connected"
     DRAFT_APPLY_XRAY_UNAVAILABLE = "draft_apply_xray_unavailable"
     DRAFT_APPLY_PERMISSIONS = "draft_apply_permissions"
+    PROFILE_EDIT_UNAVAILABLE = "profile_edit_unavailable"
+    PROFILE_EDIT_DISABLED = "profile_edit_disabled"
     PROFILE_CONTROL = "profile_control"
     PROFILE_READ_ONLY = "profile_read_only"
     PROFILE_PERMISSIONS = "profile_permissions"
@@ -85,18 +87,20 @@ REASON_MESSAGES: Mapping[UnavailableReason, str] = MappingProxyType({
         "Хранилище черновика подключено только для чтения. Отмена не выполняется."
     ),
     UnavailableReason.DRAFT_APPLY_NOT_CONNECTED: "В этом режиме применение не выполняется.",
+    UnavailableReason.PROFILE_EDIT_UNAVAILABLE: "Правка не выполняется. Адаптер не поддерживает сверку профилей.",
+    UnavailableReason.PROFILE_EDIT_DISABLED: "Правка не выполняется. Нужен интерактивный режим --edit-profile.",
     UnavailableReason.PROFILE_CONTROL: (
         "Переключение не выполняется. Нужны подтверждённые привязки, контроллер, проверка пути и возврат."
     ),
     UnavailableReason.PROFILE_READ_ONLY: "Добавление не выполняется. Библиотека только для чтения, нужен --add-profile.",
     UnavailableReason.PROFILE_PERMISSIONS: "Запись в библиотеку не выполняется. Проверьте права на DATA.",
     UnavailableReason.PROFILE_ATOMIC_UNAVAILABLE: (
-        "Добавление не выполняется. Недоступно атомарное переименование без замены файла."
+        "Запись не выполняется. Недоступно атомарное переименование без замены файла."
     ),
     UnavailableReason.PROFILE_DIRECTORY_UNSAFE: (
-        "Добавление не выполняется. Проверьте каталог библиотеки на DATA и отсутствие символических ссылок."
+        "Запись не выполняется. Проверьте каталог библиотеки на DATA и отсутствие символических ссылок."
     ),
-    UnavailableReason.SECRET_INPUT_REQUIRED: "Добавление не выполняется. Для закрытого ввода нужен интерактивный терминал.",
+    UnavailableReason.SECRET_INPUT_REQUIRED: "Запись не выполняется. Для закрытого ввода нужен интерактивный терминал.",
     UnavailableReason.DRAFT_APPLY_XRAY_UNAVAILABLE: (
         "Применение не выполняется: изолированный исполнитель проверки Xray недоступен на этой платформе или с текущими правами."
     ),
@@ -209,6 +213,7 @@ class Menu:
 
     title: str
     items: tuple[MenuItem, ...]
+    on_enter: Callable[[], None] | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         _require(valid_title(self.title), "Некорректный заголовок меню.")
@@ -242,6 +247,9 @@ class ListEntry:
     card: tuple[str, ...]
     brief: str | None = None
     preview: tuple[str, ...] = ()
+    action: Callable[[], "ValueRequest | ConfirmationRequest | list[str]"] | None = field(
+        default=None, compare=False, repr=False,
+    )
     search_text: str = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -279,6 +287,7 @@ class MenuList:
     entries: tuple[ListEntry, ...]
     summary: tuple[str, ...] = ()
     split_preview: bool = True
+    choose_action: bool = False
 
     def __post_init__(self) -> None:
         _require(valid_title(self.title), "Некорректный заголовок списка.")
@@ -297,7 +306,7 @@ class MenuList:
         )
 
 
-ValueSubmit = Callable[[str], "list[str] | ConfirmationRequest"]
+ValueSubmit = Callable[[str], "list[str] | ConfirmationRequest | ValueRequest"]
 """Приём введённой строки: выполняет сценарий и возвращает строки для вывода, ничего не печатает сам."""
 
 
@@ -312,6 +321,7 @@ class ValueRequest:
     prompt: tuple[str, ...]
     submit: ValueSubmit
     secret: bool = False
+    allow_joiners: bool = False
 
     def __post_init__(self) -> None:
         _require(
@@ -328,6 +338,7 @@ class ConfirmationRequest:
     lines: tuple[str, ...]
     accept: Callable[[], list[str]]
     require_review: bool = False
+    cancel: Callable[[], None] | None = None
 
     def __post_init__(self) -> None:
         _require(_valid_lines(self.lines) and bool(self.lines), "Вопрос задаётся непустым tuple печатных строк.")
@@ -516,7 +527,7 @@ class MenuNavigator:
 
     def open_input(self, title: str, request: ValueRequest) -> None:
         """Открыть запрос значения, который вернуло действие текущего подменю."""
-        _require(type(self.current) is Menu, "Запрос значения открывается только из подменю.")
+        _require(type(self.current) in (Menu, CardLevel), "Запрос открывается из подменю или карточки.")
         self._path.append(InputLevel(title, request))
 
     def select(self, number: int) -> Selection:
@@ -538,6 +549,8 @@ class MenuNavigator:
         if not item.available:
             return Selection(SelectionKind.UNAVAILABLE, item)
         if item.submenu is not None:
+            if item.submenu.on_enter is not None:
+                item.submenu.on_enter()
             self._path.append(item.submenu)
             return Selection(SelectionKind.ENTERED, item)
         return Selection(SelectionKind.ACTION, item)

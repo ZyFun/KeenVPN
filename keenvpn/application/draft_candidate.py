@@ -316,7 +316,8 @@ class CheckDraftCandidateHandler:
 
     def __init__(self, store: DraftSessionReader, fingerprints: SourceFingerprintSource,
                  geodata: GeoDatabaseSource | None = None, catalogs: tuple[GeoCategoryCatalog, ...] = (),
-                 *, operation_ids: OperationIdFactory = new_operation_id) -> None:
+                 *, operation_ids: OperationIdFactory = new_operation_id, protected_profile: bool = False) -> None:
+        self._protected_profile = protected_profile
         self._store = store
         self._fingerprints = fingerprints
         self._geodata = geodata
@@ -339,7 +340,7 @@ class CheckDraftCandidateHandler:
             return failed(operation_id, name, error)
         if not valid_expected_draft(draft_id, revision) or not _valid_candidate(candidate):
             return failed(operation_id, name, invalid_command())
-        scheme, declarations = inspect_routing_declarations(candidate.xray)
+        scheme, declarations = inspect_routing_declarations(candidate.xray, protected_profile=self._protected_profile)
         refs = candidate_references(candidate.xray)
         routing, warnings = _routing_checks(scheme, declarations, refs)
         geo = _geo_check(refs, candidate.geo_revisions, self._geodata, self._catalogs)

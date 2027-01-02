@@ -286,6 +286,42 @@ def _entries(directory: int, suffix: str, count_limit: int) -> dict[str, tuple[i
     return entries
 
 
+def directory_versions(path: str, suffix: str, count_limit: int) -> tuple[tuple[int, ...], dict[str, tuple[int, ...]]]:
+    """Снять версии каталога и его частей без повторного чтения содержимого."""
+    with _walk(path) as directory:
+        try:
+            version = _identity(os.fstat(directory))
+            entries = _entries(directory, suffix, count_limit)
+            confirm_directory_path(path, directory)
+            if _identity(os.fstat(directory)) != version:
+                fail_read(RouterReadFailure.CHANGED)
+            return version, entries
+        except OSError:
+            fail_read(RouterReadFailure.IO_ERROR)
+
+
+def file_version(path: str) -> tuple[int, ...] | None:
+    """Снять версию обычного файла или подтвердить отсутствие без перехода по ссылкам."""
+    parent, name = _split(path)
+    try:
+        with _walk(parent) as directory:
+            try:
+                info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                confirm_directory_path(parent, directory)
+                return None
+            if not stat.S_ISREG(info.st_mode):
+                fail_read(RouterReadFailure.UNSAFE)
+            confirm_directory_path(parent, directory)
+            return _identity(info)
+    except RouterReadError as error:
+        if error.failure is not RouterReadFailure.MISSING:
+            raise
+        return None
+    except OSError:
+        fail_read(RouterReadFailure.IO_ERROR)
+
+
 def _read_directory[T](
     path: str, suffix: str, count_limit: int, read: Callable[[int, str], T],
 ) -> tuple[os.stat_result, dict[str, T]]:

@@ -21,7 +21,7 @@ import subprocess
 import time
 
 from keenvpn.adapters.entware_files import (
-    digest_file, digest_files, fail_read, read_file, read_file_with_metadata, read_files, read_files_with_metadata,
+    digest_file, digest_files, fail_read, file_version, read_file, read_file_with_metadata, read_files, read_files_with_metadata,
     regular_file_exists,
 )
 from keenvpn.adapters.geodata_files import XRAY_ASSET_DIRECTORY, geo_inventory_from_digests
@@ -229,6 +229,16 @@ class GeoCandidateFiles:
 
     def __init__(self, *, root: str = "/") -> None:
         self._directory = _under(root, XRAY_ASSET_DIRECTORY)
+
+    def asset_guard(self, names: tuple[str, ...]) -> Callable[[], bool]:
+        """Версии всех обязательных геобаз должны совпасть по обе стороны полного чтения."""
+        if not names or not all(valid_document_name(name) for name in names):
+            fail_read(RouterReadFailure.UNSAFE)
+        paths = tuple(posixpath.join(self._directory, name) for name in names)
+        versions = tuple(file_version(path) for path in paths)
+        if None in versions:
+            fail_read(RouterReadFailure.MISSING)
+        return lambda: tuple(file_version(path) for path in paths) == versions
 
     def read_asset(self, name: str, limit: int) -> bytes:
         """Читать весь файл без ссылок и с контролем подмены; частичный ответ запрещён."""

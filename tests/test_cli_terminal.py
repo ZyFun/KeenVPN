@@ -256,6 +256,9 @@ class RunLoopTests(unittest.TestCase):
 
 class CompositionTests(unittest.TestCase):
     def test_router_sources_connect_entware_files_process_and_local_rci(self):
+        # Загрузить модуль до запрета exec, в том числе при отдельном запуске теста.
+        from keenvpn.adapters.xray_isolated_port import IsolatedInstalledXray
+
         # Сборка читает размещение; остальные файлы, процесс и RCI — только в сценариях.
         with patch("keenvpn.interfaces.cli.composition.StoragePlacementFiles.current_storage_placement",
                    return_value=None) as placement, forbid_external_effects():
@@ -278,6 +281,8 @@ class CompositionTests(unittest.TestCase):
         ):
             self.assertIsNone(found[action_id], action_id)
         # Неподтверждённое размещение не подключает хранилища.
+        self.assertIsInstance(sources.installed_xray, IsolatedInstalledXray)
+        self.assertIs(found["connections.select_group"], UnavailableReason.STORAGE_NOT_CONFIRMED)
         self.assertIs(found["settings.storage"], UnavailableReason.STORAGE_NOT_CONFIRMED)
 
     def test_menu_over_router_files_shows_results_without_private_values(self):

@@ -6,7 +6,7 @@ from typing import Protocol
 
 from keenvpn.application.contract import ErrorCategory, ErrorDetail
 from keenvpn.application.draft_journal import DraftJournalStatus
-from keenvpn.application.draft_journal_steps import ProcessChange
+from keenvpn.application.draft_journal_steps import ProcessChange, ProfileGuard
 from keenvpn.domain.draft_session import valid_draft_id
 
 
@@ -29,6 +29,24 @@ class ConfirmedDraftApply:
     revision: str
     timeout_seconds: int
     process_change: ProcessChange | None = None
+    sequence: int | None = None
+
+
+# В каждом направлении повторить проверку под блокировкой перед передачей выбора контроллеру.
+type ChangeProfile = Callable[[Callable[[], bool]], bool]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class ProfileTransition:
+    """Управление одиночным профилем через контроллер под общей блокировкой."""
+
+    activate: ChangeProfile
+    restore: ChangeProfile
+    ready: Callable[[], bool]
+    check_restore: Callable[[], bool]
+    check_applied: Callable[[], bool]
+    private_parts: tuple[str, ...]
+    guard: ProfileGuard
 
 
 @dataclass(frozen=True, slots=True, repr=False)

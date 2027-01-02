@@ -150,8 +150,9 @@ class CheckSavedDraftHandler(_SavedDraft):
     def __init__(self, store: DraftSessionReader, fingerprints: SourceFingerprintSource,
                  geodata: GeoDatabaseSource | None = None, assets: CandidateAssetSource | None = None,
                  catalogs: GeoCategorySource | None = None, tester: InstalledXrayPort | None = None,
-                 *, operation_ids: OperationIdFactory = new_operation_id) -> None:
+                 *, operation_ids: OperationIdFactory = new_operation_id, protected_profile: bool = False) -> None:
         super().__init__(store, fingerprints, operation_ids=operation_ids)
+        self._protected_profile = protected_profile
         self._geodata, self._assets, self._catalogs, self._tester = geodata, assets, catalogs, tester
 
     def _static(self, snapshot: DraftDiffSnapshot, revisions: tuple[GeoDatabase, ...], command) -> Result:
@@ -172,7 +173,8 @@ class CheckSavedDraftHandler(_SavedDraft):
         except Exception:
             return failed(self._operation_ids(), CheckDraftCandidate.name, _CATALOG_SOURCE)
         return CheckDraftCandidateHandler(self._store, self._fingerprints, self._geodata, catalogs,
-            operation_ids=self._operation_ids).execute(CheckDraftCandidate(draft_id=command.draft_id,
+            operation_ids=self._operation_ids, protected_profile=self._protected_profile).execute(CheckDraftCandidate(
+                draft_id=command.draft_id,
                 expected_revision=command.expected_revision, candidate=candidate))
 
     def _binary(self, snapshot: DraftDiffSnapshot, revisions: tuple[GeoDatabase, ...], command) -> Result:
@@ -231,7 +233,7 @@ class CheckSavedDraftHandler(_SavedDraft):
             return _STATIC_INPUT
         checks = CheckSavedDraftHandler(
             self._store, original, self._geodata, self._assets, self._catalogs, self._tester,
-            operation_ids=self._operation_ids,
+            operation_ids=self._operation_ids, protected_profile=self._protected_profile,
         )
         static = checks._static(state.original, state.geo_revisions, command)
         if not static.succeeded:

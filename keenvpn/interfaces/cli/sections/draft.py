@@ -154,7 +154,16 @@ _APPLY_FAILURE_STEPS = {
 }
 
 
-def _present_apply_result(result: DraftJournalApplyResult | DraftFileApplyRejection | ErrorDetail) -> list[str]:
+def _present_apply_result(
+    result: DraftJournalApplyResult | DraftFileApplyRejection | ErrorDetail | DraftJournalStatus,
+) -> list[str]:
+    if type(result) is DraftJournalStatus:
+        return [{
+            DraftJournalStatus.APPLIED: "Профиль переключён. Выбранный VPN-путь и доступ подтверждены.",
+            DraftJournalStatus.REJECTED: "Переключение отклонено до изменения файлов.",
+            DraftJournalStatus.COMPENSATED: "Переключение отменено. Исходный профиль и VPN-путь проверены.",
+            DraftJournalStatus.RECOVERY_REQUIRED: "Итог не подтверждён. Откройте 2 → 5 для ручной сверки.",
+        }[result]]
     lock_warning = "Не удалось подтвердить освобождение блокировки."
     if isinstance(result, ErrorDetail):
         return present_error(result)
@@ -254,7 +263,9 @@ def bind_actions(
                 if view is None:
                     return [NO_SAVED_DRAFT] if on_empty is None else on_empty()
                 # ID и токен остаются в состоянии вызова и не выводятся.
-                return present_result(handler.execute(command_type(draft_id=view.draft_id,
+                checker = (sources.draft_apply.checker(view.draft_id, view.revision)
+                           if command_type is CheckSavedDraft and sources.draft_apply is not None else handler)
+                return present_result(checker.execute(command_type(draft_id=view.draft_id,
                     expected_revision=view.revision)), presenter)
             return action
 
@@ -280,8 +291,17 @@ def bind_actions(
                      *present_draft_diff(preview.diff)]
             if preview.rejection is not None:
                 return [*lines, *present_error(preview.rejection)]
-            lines.extend(("Применить показанные изменения?", "1. Отмена", "2. Применить"))
-            return ConfirmationRequest(tuple(lines), lambda: _present_apply_result(apply.apply(preview)))
+            if preview.switch is not None:
+                lines[:0] = [
+                    f"Исходный UUID {preview.switch.original.profile_id}",
+                    f"Выбранный UUID {preview.switch.target.profile_id}",
+                    "Возможен обрыв соединений. Подтвердите доступ отдельно после проверки пути.",
+                ]
+                lines.extend(("Переключить одиночный профиль?", "1. Отмена", "2. Переключить"))
+            else:
+                lines.extend(("Применить показанные изменения?", "1. Отмена", "2. Применить"))
+            return ConfirmationRequest(tuple(lines), lambda: _present_apply_result(apply.apply(preview)),
+                                       require_review=preview.switch is not None)
 
         bindings["draft.apply"] = apply_action
     return exit_check

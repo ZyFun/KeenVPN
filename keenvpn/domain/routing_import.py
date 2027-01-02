@@ -872,7 +872,9 @@ class _TargetResolver:
     балансировщика выбирают его, как в Xray, а outbound с тем же тегом даёт повтор.
     """
 
-    def __init__(self, outbounds: list[_Outbound], balancers: object, api_tag: str | None = None) -> None:
+    def __init__(self, outbounds: list[_Outbound], balancers: object, api_tag: str | None = None,
+                 *, protected_profile: bool = False) -> None:
+        self._protected_profile = protected_profile
         self._by_tag: dict[str, list[_Outbound]] = {}
         tags: list[str] = []
         if api_tag is not None:
@@ -996,7 +998,11 @@ class _TargetResolver:
                     for reason in fallback_target.reasons
                 )
             elif len(actions) == 1 and fallback_target.action is not actions[0]:
-                reasons.append(ImportReason.FALLBACK_MIXED)
+                # Только для проверки порядка правил одиночного профиля известный
+                # BLOCK сохраняет VPN-направление при отказе. DIRECT недопустим.
+                if not (self._protected_profile and actions[0] is RoutingAction.VPN
+                        and fallback_target.action is RoutingAction.BLOCK):
+                    reasons.append(ImportReason.FALLBACK_MIXED)
         unique: list[ImportReason] = []
         for reason in reasons:
             if reason not in unique:
@@ -1192,18 +1198,20 @@ def import_routing_scheme(config: XrayConfigSet) -> RoutingScheme:
     return scheme
 
 
-def inspect_routing_declarations(config: XrayConfigSet) -> tuple[RoutingScheme, tuple[ImportReason, ...]]:
+def inspect_routing_declarations(
+    config: XrayConfigSet, *, protected_profile: bool = False,
+) -> tuple[RoutingScheme, tuple[ImportReason, ...]]:
     """Импортировать схему кандидата и проверить в том числе неиспользуемые назначения.
 
     Из копии части исключаются известные необязательные поля со значением
     null по правилам candidate_document. Обычный импорт читает исходное
     представление полей документа.
     """
-    return _import_routing(config, inspect_declarations=True)
+    return _import_routing(config, inspect_declarations=True, protected_profile=protected_profile)
 
 
 def _import_routing(
-    config: XrayConfigSet, *, inspect_declarations: bool,
+    config: XrayConfigSet, *, inspect_declarations: bool, protected_profile: bool = False,
 ) -> tuple[RoutingScheme, tuple[ImportReason, ...]]:
     if type(config) is not XrayConfigSet:
         _raise_detached(RoutingImportErrorCode.CONFIG)
@@ -1229,7 +1237,8 @@ def _import_routing(
         case_variant = True
     groups: tuple[ImportedRuleGroup, ...] = ()
     rules_readable = False
-    resolver = _TargetResolver(outbounds, routing.get("balancers") if type(routing) is dict else None, api_tag)
+    resolver = _TargetResolver(outbounds, routing.get("balancers") if type(routing) is dict else None,
+                               api_tag, protected_profile=protected_profile)
     declarations = resolver.declaration_reasons(outbounds) if inspect_declarations else ()
     if routing is None:
         reasons.append(ImportReason.ROUTING_MISSING)

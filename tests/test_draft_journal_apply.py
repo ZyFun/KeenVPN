@@ -266,6 +266,25 @@ class DraftJournalApplyTests(DraftJournalFixture, unittest.TestCase):
         self.assertEqual(self.first.read_bytes(), ORIGINAL)
         self.assertFalse(self.backups.exists())
 
+    def test_unnumbered_verify_requires_present_draft(self):
+        self.save(self.file_candidate)
+
+        def lost():
+            (self.root / "draft" / DRAFT_FILE_NAME).unlink()
+            return True
+
+        self.assert_status(self.apply(verify=lost), "recovery_required")
+
+    def test_unnumbered_verify_requires_same_draft(self):
+        self.save(self.file_candidate)
+
+        def replaced():
+            path = self.root / "draft" / DRAFT_FILE_NAME
+            path.write_bytes(path.read_bytes() + b"\n")
+            return True
+
+        self.assert_status(self.apply(verify=replaced), "recovery_required")
+
     def test_no_process_transition_runs_for_file_only_change(self):
         self.save(self.file_candidate)
         with patch.object(self.process, "change") as change:

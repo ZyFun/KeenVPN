@@ -86,6 +86,22 @@ class DraftRecoveryFixture:
         self.assertIn("draft_apply_recovery_required", self.case.flow("7\n3\n"))
         self.assertEqual(before, self.case.router.snapshot())
 
+    def test_old_switch_marker_does_not_change_file_recovery(self):
+        from keenvpn.domain.manager_metadata import UnknownFields
+        stored = self.case.store.read_draft()
+        extra = UnknownFields({"profile_switch_v1": {"target": "obsolete"}})
+        revision = self.case.store.replace_draft(replace(stored.session, extra=extra), stored.revision)
+        from keenvpn.application.draft_session import DRAFT_CHANGED, draft_revision_token
+        self.assertEqual(self.case.handler.prepare(stored.session.draft_id, draft_revision_token(revision)), DRAFT_CHANGED)
+        # Старый файловый исполнитель сохранял неизвестное расширение.
+        with patch("keenvpn.application.saved_draft_apply.SWITCH_KEY", "no_switch_support"):
+            self.interrupt()
+        self.assertFalse(self.handler.prepare().profile_switch)
+        self.handler._switches = object()
+        preview = self.handler.prepare()
+        self.assertFalse(preview.profile_switch)
+        self.assertEqual(self.handler.confirm(preview).state, "restored")
+
     def legacy_return(self):
         self.interrupt()
         document = json.loads(self.log.read_bytes())

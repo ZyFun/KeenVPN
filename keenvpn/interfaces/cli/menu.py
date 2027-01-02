@@ -54,6 +54,7 @@ class UnavailableReason(StrEnum):
     DRAFT_APPLY_NOT_CONNECTED = "draft_apply_not_connected"
     DRAFT_APPLY_XRAY_UNAVAILABLE = "draft_apply_xray_unavailable"
     DRAFT_APPLY_PERMISSIONS = "draft_apply_permissions"
+    PROFILE_CONTROL = "profile_control"
     PROFILE_READ_ONLY = "profile_read_only"
     PROFILE_PERMISSIONS = "profile_permissions"
     PROFILE_ATOMIC_UNAVAILABLE = "profile_atomic_unavailable"
@@ -84,6 +85,9 @@ REASON_MESSAGES: Mapping[UnavailableReason, str] = MappingProxyType({
         "Хранилище черновика подключено только для чтения. Отмена не выполняется."
     ),
     UnavailableReason.DRAFT_APPLY_NOT_CONNECTED: "В этом режиме применение не выполняется.",
+    UnavailableReason.PROFILE_CONTROL: (
+        "Переключение не выполняется. Нужны подтверждённые привязки, контроллер, проверка пути и возврат."
+    ),
     UnavailableReason.PROFILE_READ_ONLY: "Добавление не выполняется. Библиотека только для чтения, нужен --add-profile.",
     UnavailableReason.PROFILE_PERMISSIONS: "Запись в библиотеку не выполняется. Проверьте права на DATA.",
     UnavailableReason.PROFILE_ATOMIC_UNAVAILABLE: (
@@ -323,6 +327,7 @@ class ConfirmationRequest:
 
     lines: tuple[str, ...]
     accept: Callable[[], list[str]]
+    require_review: bool = False
 
     def __post_init__(self) -> None:
         _require(_valid_lines(self.lines) and bool(self.lines), "Вопрос задаётся непустым tuple печатных строк.")

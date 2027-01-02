@@ -33,6 +33,7 @@ _MARK = {
     UnavailableReason.DRAFT_APPLY_NOT_CONNECTED: "запись не подключена",
     UnavailableReason.DRAFT_APPLY_XRAY_UNAVAILABLE: "проверка Xray недоступна",
     UnavailableReason.DRAFT_APPLY_PERMISSIONS: "нет доступа на запись",
+    UnavailableReason.PROFILE_CONTROL: "нет проверенного управления",
     UnavailableReason.PROFILE_READ_ONLY: "только чтение, нужен --add-profile",
     UnavailableReason.PROFILE_PERMISSIONS: "запись на DATA недоступна",
     UnavailableReason.PROFILE_ATOMIC_UNAVAILABLE: "нет атомарной записи",
@@ -244,6 +245,9 @@ class InteractiveMenu:
         self._list_layout = _DEFAULT_LIST_LAYOUT
         self._related_actions: tuple[MenuItem, ...] = ()
         self._question: ConfirmationRequest | ExitNotice | None = None
+        self._seen_rows = 0
+        self._seen_width = 0
+        self._options_seen = False
         self._scroll = 0
         self._page = 8
         self._list_offset: int | None = None
@@ -345,6 +349,8 @@ class InteractiveMenu:
                 self.navigator.open_input(selected.item.title, result)
             elif type(result) is ConfirmationRequest:
                 self._question = result
+                self._seen_rows = 0
+                self._options_seen = False
             elif type(result) is ExitNotice:
                 self._exit(result)
             else:
@@ -359,6 +365,11 @@ class InteractiveMenu:
         allowed = ("", "0", "1", "2") if isinstance(question, ConfirmationRequest) else ("", "1", "2")
         if value not in allowed:
             self._notice = CONFIRMATION_HINT if isinstance(question, ConfirmationRequest) else "Введите 1, 2 или пустую строку."
+            return
+        if (value == "2" and isinstance(question, ConfirmationRequest)
+                and question.require_review and not self._options_seen):
+            self._notice = "Просмотрите изменения до вариантов ответа (↓ или PgDn)."
+            self._scroll = self._seen_rows
             return
         self._question = None
         self._reset_page()
@@ -403,6 +414,8 @@ class InteractiveMenu:
                 result = level.request.submit(value)
                 if isinstance(result, ConfirmationRequest):
                     self._question = result
+                    self._seen_rows = 0
+                    self._options_seen = False
                 else:
                     self._retry = level
                     self._show_report(level.title, result, self._action_id)
@@ -793,7 +806,17 @@ class InteractiveMenu:
             if heading and roomy:
                 rows.append(_draw(("─" * width, "line"), palette))
             rows.extend(_report_rows(lines, width, palette, facts=bool(self._report) and self._report_page == 0))
+            review = isinstance(self._question, ConfirmationRequest) and self._question.require_review
+            if review and self._seen_width != width:
+                self._seen_width = width
+                self._seen_rows = self._scroll = 0
+                self._options_seen = False
+            if review:
+                self._scroll = min(self._scroll, self._seen_rows)
             self._scroll = min(self._scroll, max(0, len(rows)-self._page))
+            if review and len(header) + len(suffix) < height:
+                self._seen_rows = max(self._seen_rows, self._scroll + self._page)
+                self._options_seen = self._seen_rows >= len(rows)
             content = rows[self._scroll:self._scroll+self._page]
             content.extend([_draw(("", ""), palette, width)] * (self._page-len(content)))
         return "\r\n".join(header + panel(content) + suffix)
